@@ -2,6 +2,7 @@ project(
     'gridphonic',
     'cpp',
     version: '0.1.0',
+    license: 'MIT',
     meson_version: '>=1.11.0',
     default_options: [
         'cpp_std=c++23',
