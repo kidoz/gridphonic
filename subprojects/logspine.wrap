@@ -1,0 +1,4 @@
+[wrap-git]
+url = https://github.com/kidoz/logspine.git
+revision = d8ce866eb92d449b5def33026e8b019224ad46c3
+depth = 1
