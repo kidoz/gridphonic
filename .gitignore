@@ -1,0 +1,55 @@
+# Meson build directories
+/build*/
+/meson-logs/
+/meson-info/
+/meson-private/
+/meson-uninstalled/
+
+# Meson generated files when configured in-tree
+/compile_commands.json
+/.ninja_deps
+/.ninja_log
+/build.ninja
+
+# Build products
+*.a
+*.o
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.dSYM/
+/gridphonic
+/gridphonic-render
+/gridphonic_tests
+
+# Meson wrap downloads and extracted subprojects
+/subprojects/*
+!/subprojects/*.wrap
+!/subprojects/packagefiles/
+!/subprojects/packagefiles/**
+
+# Python caches from tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local IDE/editor state
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Local logs, coverage, and diagnostics
+*.log
+*.profraw
+*.profdata
+coverage/
+
+# Local render/screenshot artifacts
+*.wav
+*.ppm
+/img*.png
