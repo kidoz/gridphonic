@@ -1,6 +1,7 @@
 #include "app/application.hpp"
 #include "app/logspine_logger.hpp"
 #include "app/services.hpp"
+#include "platform/metronome_player.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,7 +40,8 @@
 
 template <> struct ctorwire::dependencies<gridphonic::app::AppController>
 {
-    using type = ctorwire::types<std::shared_ptr<gridphonic::app::IApplicationLogger>>;
+    using type = ctorwire::types<std::shared_ptr<gridphonic::app::IApplicationLogger>,
+                                 std::shared_ptr<gridphonic::app::IPlaybackService>>;
 };
 
 namespace {
@@ -603,11 +605,17 @@ void log_frontend_start(gridphonic::app::IApplicationLogger& logger, bool smoke)
             return;
         }
         if (action == "transport.play") {
-            transport_label->set_text("Playing 001:00");
-            status_bar->set_segment(0, "Playing");
+            auto result = controller.play_transport();
+            if (result) {
+                transport_label->set_text("Playing 001:00");
+                status_bar->set_segment(0, "Playing click");
+            } else {
+                status_bar->set_segment(0, "Playback unavailable");
+            }
             return;
         }
         if (action == "transport.stop") {
+            controller.stop_transport();
             transport_label->set_text("Stopped 001:00");
             status_bar->set_segment(0, "Stopped");
             return;
@@ -876,7 +884,8 @@ build_workstation(gridphonic::app::AppController& controller,
     status_bar->set_debug_name("gridphonic.status_bar");
     status_bar->set_horizontal_size_policy(nk::SizePolicy::Expanding);
     status_bar->set_vertical_size_policy(nk::SizePolicy::Fixed);
-    status_bar->set_segments({"Ready", "Offline backend", "48 kHz", "0 xruns"});
+    status_bar->set_segments(
+        {"Ready", std::string{controller.playback_backend_name()}, "48 kHz", "0 xruns"});
     status_bar->ensure_accessible().set_role(nk::AccessibleRole::Status);
     status_bar->ensure_accessible().set_name("Application status");
 
@@ -992,7 +1001,9 @@ try {
     auto log_runtime = gridphonic::app::create_logspine_runtime();
     auto injector = ctorwire::make_injector(
         ctorwire::instance<std::shared_ptr<gridphonic::app::IApplicationLogger>>(
-            log_runtime.application_logger));
+            log_runtime.application_logger),
+        ctorwire::instance<std::shared_ptr<gridphonic::app::IPlaybackService>>(
+            gridphonic::platform::make_metronome_player()));
 
     auto controller = injector.create<gridphonic::app::AppController>();
     const int exit_code = run_frontend(argc, argv, controller, *log_runtime.application_logger);

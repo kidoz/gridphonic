@@ -17,16 +17,23 @@ class AppController
   public:
     AppController();
     explicit AppController(std::shared_ptr<IApplicationLogger> logger);
+    AppController(std::shared_ptr<IApplicationLogger> logger,
+                  std::shared_ptr<IPlaybackService> playback);
 
     [[nodiscard]] const core::Project& project() const;
     [[nodiscard]] core::Project& project();
     [[nodiscard]] std::expected<void, std::string> new_project(std::string title);
     [[nodiscard]] std::expected<void, std::string> save_as(const std::filesystem::path& path);
     [[nodiscard]] std::expected<void, std::string> open(const std::filesystem::path& path);
+    [[nodiscard]] std::expected<void, std::string> play_transport();
+    void stop_transport();
+    [[nodiscard]] bool transport_playing() const;
+    [[nodiscard]] std::string_view playback_backend_name() const;
 
   private:
     core::Project project_;
     std::shared_ptr<IApplicationLogger> logger_;
+    std::shared_ptr<IPlaybackService> playback_;
 };
 
 struct CompositionRoot

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 namespace gridphonic::app {
@@ -9,7 +10,13 @@ namespace gridphonic::app {
 AppController::AppController() : AppController(std::make_shared<NullApplicationLogger>()) {}
 
 AppController::AppController(std::shared_ptr<IApplicationLogger> logger)
-    : logger_(std::move(logger))
+    : AppController(std::move(logger), std::make_shared<NullPlaybackService>())
+{
+}
+
+AppController::AppController(std::shared_ptr<IApplicationLogger> logger,
+                             std::shared_ptr<IPlaybackService> playback)
+    : logger_(std::move(logger)), playback_(std::move(playback))
 {
     logger_->info("app.lifecycle", "app controller created", {});
 }
@@ -59,6 +66,37 @@ std::expected<void, std::string> AppController::open(const std::filesystem::path
     project_ = std::move(*loaded);
     logger_->info("project.io", "project opened", fields);
     return {};
+}
+
+std::expected<void, std::string> AppController::play_transport()
+{
+    auto result = playback_->start();
+    const std::array fields{
+        LogField{.key = "backend", .value = std::string{playback_->backend_name()}}};
+    if (result) {
+        logger_->info("transport.lifecycle", "transport started", fields);
+    } else {
+        logger_->error("transport.lifecycle", "transport start failed", fields);
+    }
+    return result;
+}
+
+void AppController::stop_transport()
+{
+    playback_->stop();
+    const std::array fields{
+        LogField{.key = "backend", .value = std::string{playback_->backend_name()}}};
+    logger_->info("transport.lifecycle", "transport stopped", fields);
+}
+
+bool AppController::transport_playing() const
+{
+    return playback_->is_playing();
+}
+
+std::string_view AppController::playback_backend_name() const
+{
+    return playback_->backend_name();
 }
 
 CompositionRoot make_composition_root()

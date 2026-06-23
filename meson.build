@@ -139,6 +139,7 @@ gridphonic_dsp_dep = declare_dependency(
 )
 
 audio_sources = files(
+    'src/audio/click_playback.cpp',
     'src/audio/offline_renderer.cpp',
     'src/audio/scheduler.cpp',
 )
@@ -204,16 +205,25 @@ gridphonic_app_dep = declare_dependency(
     ],
 )
 
-platform_sources = files('src/platform/clock.cpp')
+platform_sources = files(
+    'src/platform/clock.cpp',
+    'src/platform/metronome_player.cpp',
+)
+platform_deps = [gridphonic_audio_dep]
+if host_machine.system() == 'darwin'
+    platform_deps += dependency('appleframeworks', modules: ['AudioToolbox'])
+endif
 gridphonic_platform = static_library(
     'gridphonic_platform',
     platform_sources,
     include_directories: src_inc,
     cpp_args: project_args,
+    dependencies: platform_deps,
 )
 gridphonic_platform_dep = declare_dependency(
     link_with: gridphonic_platform,
     include_directories: src_inc,
+    dependencies: platform_deps,
 )
 
 if get_option('build_app')

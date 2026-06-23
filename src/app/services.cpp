@@ -26,4 +26,21 @@ void NullApplicationLogger::error(std::string_view category, std::string_view me
     static_cast<void>(fields);
 }
 
+std::expected<void, std::string> NullPlaybackService::start()
+{
+    return std::unexpected{"no real-time audio backend is configured"};
+}
+
+void NullPlaybackService::stop() noexcept {}
+
+bool NullPlaybackService::is_playing() const noexcept
+{
+    return false;
+}
+
+std::string_view NullPlaybackService::backend_name() const noexcept
+{
+    return "offline";
+}
+
 } // namespace gridphonic::app

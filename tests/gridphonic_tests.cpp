@@ -1,4 +1,6 @@
 #include "app/application.hpp"
+#include "app/services.hpp"
+#include "audio/click_playback.hpp"
 #include "audio/offline_renderer.hpp"
 #include "audio/scheduler.hpp"
 #include "core/project.hpp"
@@ -9,12 +11,14 @@
 #include "midi/smf.hpp"
 #include "tracker/pattern.hpp"
 
+#include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstdint>
 #include <ctorwire/ctorwire.hpp>
+#include <expected>
 #include <memory>
 #include <span>
 #include <string>
@@ -23,7 +27,8 @@
 
 template <> struct ctorwire::dependencies<gridphonic::app::AppController>
 {
-    using type = ctorwire::types<std::shared_ptr<gridphonic::app::IApplicationLogger>>;
+    using type = ctorwire::types<std::shared_ptr<gridphonic::app::IApplicationLogger>,
+                                 std::shared_ptr<gridphonic::app::IPlaybackService>>;
 };
 
 namespace {
@@ -54,6 +59,37 @@ class CapturingLogger final : public gridphonic::app::IApplicationLogger
 
     std::vector<std::string> records;
     std::size_t captured_field_count{};
+};
+
+class FakePlaybackService final : public gridphonic::app::IPlaybackService
+{
+  public:
+    [[nodiscard]] std::expected<void, std::string> start() override
+    {
+        playing = true;
+        ++start_count;
+        return {};
+    }
+
+    void stop() noexcept override
+    {
+        playing = false;
+        ++stop_count;
+    }
+
+    [[nodiscard]] bool is_playing() const noexcept override
+    {
+        return playing;
+    }
+
+    [[nodiscard]] std::string_view backend_name() const noexcept override
+    {
+        return "fake";
+    }
+
+    bool playing{};
+    std::uint32_t start_count{};
+    std::uint32_t stop_count{};
 };
 
 } // namespace
@@ -228,6 +264,32 @@ TEST_CASE("Bounded queue reports overflow without allocation")
     CHECK_FALSE(queue.pop().has_value());
 }
 
+TEST_CASE("Click playback engine renders an audible metronome block and advances position")
+{
+    gridphonic::audio::ClickPlaybackEngine engine{gridphonic::audio::ClickPlaybackConfig{
+        .sample_rate = gridphonic::core::SampleRate{48000},
+        .frames_per_buffer = gridphonic::core::FramesPerBuffer{256},
+        .channels = 2,
+        .tempo_bpm = 120.0,
+        .amplitude = 0.5F,
+    }};
+    std::array<float, 512> output{};
+
+    engine.render_interleaved(output, gridphonic::core::FramesPerBuffer{256});
+    CHECK(std::ranges::all_of(output, [](float sample) { return sample == 0.0F; }));
+
+    engine.start();
+    engine.render_interleaved(output, gridphonic::core::FramesPerBuffer{256});
+    CHECK(output.front() == Catch::Approx(0.5F));
+    CHECK(output.at(1) == Catch::Approx(0.5F));
+    CHECK(engine.position().value == 256);
+
+    engine.stop();
+    engine.render_interleaved(output, gridphonic::core::FramesPerBuffer{256});
+    CHECK(std::ranges::all_of(output, [](float sample) { return sample == 0.0F; }));
+    CHECK(engine.position().value == 256);
+}
+
 TEST_CASE("Offline renderer is deterministic and WAV export supports float and PCM24")
 {
     const gridphonic::audio::OfflineRenderer renderer;
@@ -292,8 +354,10 @@ TEST_CASE("AppController creates and saves project state through repository boun
 TEST_CASE("CtorWire resolves AppController with injected application logger")
 {
     auto logger = std::make_shared<CapturingLogger>();
+    auto playback = std::make_shared<FakePlaybackService>();
     auto injector = ctorwire::make_injector(
-        ctorwire::instance<std::shared_ptr<gridphonic::app::IApplicationLogger>>(logger));
+        ctorwire::instance<std::shared_ptr<gridphonic::app::IApplicationLogger>>(logger),
+        ctorwire::instance<std::shared_ptr<gridphonic::app::IPlaybackService>>(playback));
 
     auto controller = injector.create<gridphonic::app::AppController>();
     REQUIRE(controller.new_project("Injected").has_value());
@@ -302,4 +366,23 @@ TEST_CASE("CtorWire resolves AppController with injected application logger")
     CHECK(logger->records[0] == "app.lifecycle:app controller created");
     CHECK(logger->records[1] == "project.lifecycle:new project");
     CHECK(logger->captured_field_count == 1);
+}
+
+TEST_CASE("AppController starts and stops transport through playback service")
+{
+    auto logger = std::make_shared<CapturingLogger>();
+    auto playback = std::make_shared<FakePlaybackService>();
+    gridphonic::app::AppController controller{logger, playback};
+
+    REQUIRE(controller.play_transport().has_value());
+    CHECK(controller.transport_playing());
+    CHECK(playback->start_count == 1);
+
+    controller.stop_transport();
+    CHECK_FALSE(controller.transport_playing());
+    CHECK(playback->stop_count == 1);
+
+    REQUIRE(logger->records.size() >= 3);
+    CHECK(logger->records.at(1) == "transport.lifecycle:transport started");
+    CHECK(logger->records.at(2) == "transport.lifecycle:transport stopped");
 }
