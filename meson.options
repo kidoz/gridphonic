@@ -1,0 +1,8 @@
+option('build_app', type: 'boolean', value: true, description: 'Build Gridphonic application entry point')
+option('build_tests', type: 'boolean', value: true, description: 'Build Catch2 tests')
+option('build_tools', type: 'boolean', value: true, description: 'Build command-line tools')
+option('developer_mode', type: 'boolean', value: false, description: 'Enable developer diagnostics')
+option('enable_format', type: 'boolean', value: true, description: 'Enable format targets')
+option('enable_clang_tidy', type: 'boolean', value: true, description: 'Enable clang-tidy targets')
+option('audio_backend', type: 'combo', choices: ['offline', 'coreaudio', 'pipewire', 'jack', 'alsa', 'wasapi'], value: 'offline', description: 'Audio backend selection')
+option('midi_backend', type: 'combo', choices: ['none', 'coremidi', 'alsa', 'winmm'], value: 'none', description: 'MIDI device backend selection')
