@@ -49,11 +49,6 @@ class EventScheduler
     std::vector<ScheduledEvent> events_;
 };
 
-struct PlaybackSnapshot
-{
-    std::vector<ScheduledEvent> events;
-};
-
 template <typename T, std::size_t Capacity> class BoundedSpscQueue
 {
   public:

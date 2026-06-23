@@ -26,8 +26,8 @@ Implemented foundations:
 - FormatX strict JSON serialization for `.gridphonic` project files.
 - SMF import/export, tracker sequencing, WAV float/PCM24 export, deterministic scheduler, and
   offline render proof tests.
-- CoreAudio metronome proof on macOS, reached from the NodalKit Play/Stop controls through the
-  application playback service boundary.
+- Snapshot-backed CoreAudio metronome proof on macOS, reached from the NodalKit Play/Stop controls
+  through the application playback service boundary.
 - Meson targets for format, clang-tidy, tests, and quality gates.
 
 Not complete yet:
@@ -107,7 +107,7 @@ src/core       Musical time, project model, tracks, undo history
 src/midi       SMF import/export and MIDI event model
 src/tracker    Pattern cells, row operations, order sequencing
 src/dsp        Gain, pan, dither, measurement helpers
-src/audio      Scheduler, bounded queues, click playback, offline render proof
+src/audio      Scheduler, playback snapshots, bounded queues, click playback, offline render proof
 src/io         .gridphonic JSON and WAV I/O
 src/app        Controllers, service boundaries, logging adapter
 src/frontend   NodalKit UI shell

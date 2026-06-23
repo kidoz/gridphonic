@@ -142,6 +142,7 @@ gridphonic_dsp_dep = declare_dependency(
 audio_sources = files(
     'src/audio/click_playback.cpp',
     'src/audio/offline_renderer.cpp',
+    'src/audio/playback_snapshot.cpp',
     'src/audio/scheduler.cpp',
 )
 gridphonic_audio = static_library(

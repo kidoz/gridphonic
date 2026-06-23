@@ -30,14 +30,19 @@ class CoreAudioMetronomePlayer final : public app::IPlaybackService
         }
     }
 
-    [[nodiscard]] std::expected<void, std::string> start() override
+    [[nodiscard]] std::expected<void, std::string>
+    start(const audio::PlaybackSnapshot& snapshot) override
     {
         if (engine_.is_playing()) {
             return {};
         }
+        if (auto supported = validate_snapshot(snapshot); !supported) {
+            return supported;
+        }
         if (auto prepared = prepare(); !prepared) {
             return prepared;
         }
+        engine_.load_snapshot(snapshot);
         engine_.start();
         for (AudioQueueBufferRef buffer : buffers_) {
             render(buffer);
@@ -83,6 +88,18 @@ class CoreAudioMetronomePlayer final : public app::IPlaybackService
     static constexpr std::uint32_t bytes_per_frame = bytes_per_sample * channels;
     static constexpr std::uint32_t bytes_per_buffer = bytes_per_frame * frames_per_buffer;
 
+    [[nodiscard]] static std::expected<void, std::string>
+    validate_snapshot(const audio::PlaybackSnapshot& snapshot)
+    {
+        if (snapshot.settings.sample_rate.value != sample_rate ||
+            snapshot.settings.frames_per_buffer.value != frames_per_buffer ||
+            snapshot.settings.channels != channels) {
+            return std::unexpected{
+                "CoreAudio metronome proof supports only 48 kHz, stereo, 256-frame snapshots"};
+        }
+        return {};
+    }
+
     [[nodiscard]] std::expected<void, std::string> prepare()
     {
         if (queue_ != nullptr) {
@@ -106,14 +123,6 @@ class CoreAudioMetronomePlayer final : public app::IPlaybackService
             return std::unexpected{"failed to create CoreAudio output queue: " +
                                    std::to_string(status)};
         }
-
-        engine_.configure(audio::ClickPlaybackConfig{
-            .sample_rate = core::SampleRate{sample_rate},
-            .frames_per_buffer = core::FramesPerBuffer{frames_per_buffer},
-            .channels = channels,
-            .tempo_bpm = 120.0,
-            .amplitude = 0.20F,
-        });
 
         for (AudioQueueBufferRef& buffer : buffers_) {
             if (const OSStatus status = AudioQueueAllocateBuffer(queue_, bytes_per_buffer, &buffer);

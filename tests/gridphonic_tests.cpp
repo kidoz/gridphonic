@@ -2,6 +2,7 @@
 #include "app/services.hpp"
 #include "audio/click_playback.hpp"
 #include "audio/offline_renderer.hpp"
+#include "audio/playback_snapshot.hpp"
 #include "audio/scheduler.hpp"
 #include "core/project.hpp"
 #include "core/tempo_map.hpp"
@@ -64,8 +65,10 @@ class CapturingLogger final : public gridphonic::app::IApplicationLogger
 class FakePlaybackService final : public gridphonic::app::IPlaybackService
 {
   public:
-    [[nodiscard]] std::expected<void, std::string> start() override
+    [[nodiscard]] std::expected<void, std::string>
+    start(const gridphonic::audio::PlaybackSnapshot& snapshot) override
     {
+        last_snapshot = snapshot;
         playing = true;
         ++start_count;
         return {};
@@ -90,6 +93,7 @@ class FakePlaybackService final : public gridphonic::app::IPlaybackService
     bool playing{};
     std::uint32_t start_count{};
     std::uint32_t stop_count{};
+    gridphonic::audio::PlaybackSnapshot last_snapshot{};
 };
 
 } // namespace
@@ -264,15 +268,65 @@ TEST_CASE("Bounded queue reports overflow without allocation")
     CHECK_FALSE(queue.pop().has_value());
 }
 
-TEST_CASE("Click playback engine renders an audible metronome block and advances position")
+TEST_CASE("Playback snapshot builder maps project tempo and tracker events to sample frames")
+{
+    gridphonic::core::Project project;
+    gridphonic::tracker::Pattern pattern{2, 4};
+    pattern.cell(2, 1).note = 64;
+    pattern.cell(2, 1).volume = 100;
+    const auto tracker_events =
+        gridphonic::tracker::sequence_pattern(pattern, gridphonic::core::PpqResolution{960}, 4);
+
+    auto snapshot = gridphonic::audio::build_tracker_snapshot(project, tracker_events);
+    REQUIRE(snapshot.has_value());
+    REQUIRE(snapshot->events.size() == 1);
+    CHECK(snapshot->events.front().frame.value == 12000);
+    CHECK(snapshot->events.front().track == 1);
+    CHECK(snapshot->events.front().data1 == 64);
+    CHECK(snapshot->events.front().data2 == 100);
+}
+
+TEST_CASE("Project metronome snapshot follows tempo map beat positions")
+{
+    gridphonic::core::Project project;
+    REQUIRE(project.tempo_map()
+                .add_tempo_change(gridphonic::core::PpqTick{960}, gridphonic::core::TempoBpm{60.0})
+                .has_value());
+
+    auto snapshot = gridphonic::audio::build_project_metronome_snapshot(
+        project, gridphonic::audio::PlaybackSnapshotBuildOptions{.metronome_beats = 3});
+    REQUIRE(snapshot.has_value());
+    REQUIRE(snapshot->events.size() == 3);
+    CHECK(snapshot->events.at(0).frame.value == 0);
+    CHECK(snapshot->events.at(1).frame.value == 24000);
+    CHECK(snapshot->events.at(2).frame.value == 72000);
+    CHECK(snapshot->duration.value == 120000);
+}
+
+TEST_CASE("Click playback engine renders scheduled snapshot events across block boundaries")
 {
     gridphonic::audio::ClickPlaybackEngine engine{gridphonic::audio::ClickPlaybackConfig{
         .sample_rate = gridphonic::core::SampleRate{48000},
         .frames_per_buffer = gridphonic::core::FramesPerBuffer{256},
         .channels = 2,
-        .tempo_bpm = 120.0,
         .amplitude = 0.5F,
     }};
+    engine.load_snapshot(gridphonic::audio::PlaybackSnapshot{
+        .settings =
+            gridphonic::audio::PlaybackSnapshotSettings{
+                .sample_rate = gridphonic::core::SampleRate{48000},
+                .frames_per_buffer = gridphonic::core::FramesPerBuffer{256},
+                .channels = 2,
+                .click_amplitude = 0.5F,
+                .click_length_ms = 5.0,
+            },
+        .events = {gridphonic::audio::ScheduledEvent{
+            .frame = gridphonic::core::SampleFrame{255},
+            .kind = gridphonic::audio::ScheduledEventKind::NoteOn,
+            .data2 = 127,
+        }},
+        .duration = gridphonic::core::SampleFrame{48000},
+    });
     std::array<float, 512> output{};
 
     engine.render_interleaved(output, gridphonic::core::FramesPerBuffer{256});
@@ -280,14 +334,19 @@ TEST_CASE("Click playback engine renders an audible metronome block and advances
 
     engine.start();
     engine.render_interleaved(output, gridphonic::core::FramesPerBuffer{256});
-    CHECK(output.front() == Catch::Approx(0.5F));
-    CHECK(output.at(1) == Catch::Approx(0.5F));
+    CHECK(output.at(510) == Catch::Approx(0.5F));
+    CHECK(output.at(511) == Catch::Approx(0.5F));
     CHECK(engine.position().value == 256);
+
+    engine.render_interleaved(output, gridphonic::core::FramesPerBuffer{256});
+    CHECK(output.front() == Catch::Approx(0.497916F).epsilon(0.001F));
+    CHECK(output.at(1) == Catch::Approx(0.497916F).epsilon(0.001F));
+    CHECK(engine.position().value == 512);
 
     engine.stop();
     engine.render_interleaved(output, gridphonic::core::FramesPerBuffer{256});
     CHECK(std::ranges::all_of(output, [](float sample) { return sample == 0.0F; }));
-    CHECK(engine.position().value == 256);
+    CHECK(engine.position().value == 512);
 }
 
 TEST_CASE("Offline renderer is deterministic and WAV export supports float and PCM24")
@@ -377,6 +436,8 @@ TEST_CASE("AppController starts and stops transport through playback service")
     REQUIRE(controller.play_transport().has_value());
     CHECK(controller.transport_playing());
     CHECK(playback->start_count == 1);
+    REQUIRE_FALSE(playback->last_snapshot.events.empty());
+    CHECK(playback->last_snapshot.events.front().frame.value == 0);
 
     controller.stop_transport();
     CHECK_FALSE(controller.transport_playing());

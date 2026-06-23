@@ -5,6 +5,10 @@
 #include <string>
 #include <string_view>
 
+namespace gridphonic::audio {
+struct PlaybackSnapshot;
+}
+
 namespace gridphonic::app {
 
 struct LogField
@@ -42,7 +46,8 @@ class IPlaybackService
   public:
     virtual ~IPlaybackService() = default;
 
-    [[nodiscard]] virtual std::expected<void, std::string> start() = 0;
+    [[nodiscard]] virtual std::expected<void, std::string>
+    start(const audio::PlaybackSnapshot& snapshot) = 0;
     virtual void stop() noexcept = 0;
     [[nodiscard]] virtual bool is_playing() const noexcept = 0;
     [[nodiscard]] virtual std::string_view backend_name() const noexcept = 0;
@@ -51,7 +56,8 @@ class IPlaybackService
 class NullPlaybackService final : public IPlaybackService
 {
   public:
-    [[nodiscard]] std::expected<void, std::string> start() override;
+    [[nodiscard]] std::expected<void, std::string>
+    start(const audio::PlaybackSnapshot& snapshot) override;
     void stop() noexcept override;
     [[nodiscard]] bool is_playing() const noexcept override;
     [[nodiscard]] std::string_view backend_name() const noexcept override;

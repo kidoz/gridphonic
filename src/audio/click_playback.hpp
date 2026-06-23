@@ -1,10 +1,12 @@
 #pragma once
 
+#include "audio/playback_snapshot.hpp"
 #include "core/types.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace gridphonic::audio {
 
@@ -13,8 +15,8 @@ struct ClickPlaybackConfig
     core::SampleRate sample_rate{48000};
     core::FramesPerBuffer frames_per_buffer{256};
     std::uint16_t channels{2};
-    double tempo_bpm{120.0};
     float amplitude{0.20F};
+    double click_length_ms{5.0};
 };
 
 class ClickPlaybackEngine
@@ -24,6 +26,7 @@ class ClickPlaybackEngine
     explicit ClickPlaybackEngine(const ClickPlaybackConfig& config);
 
     void configure(const ClickPlaybackConfig& config);
+    void load_snapshot(const PlaybackSnapshot& snapshot);
     void start() noexcept;
     void stop() noexcept;
     void reset() noexcept;
@@ -38,8 +41,8 @@ class ClickPlaybackEngine
   private:
     std::atomic<bool> playing_{false};
     std::atomic<std::int64_t> position_{0};
+    std::vector<ScheduledEvent> events_;
     core::FramesPerBuffer frames_per_buffer_{256};
-    std::int64_t beat_interval_frames_{24000};
     std::int64_t click_frames_{240};
     std::uint16_t channels_{2};
     float amplitude_{0.20F};

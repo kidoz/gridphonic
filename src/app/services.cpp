@@ -26,8 +26,9 @@ void NullApplicationLogger::error(std::string_view category, std::string_view me
     static_cast<void>(fields);
 }
 
-std::expected<void, std::string> NullPlaybackService::start()
+std::expected<void, std::string> NullPlaybackService::start(const audio::PlaybackSnapshot& snapshot)
 {
+    static_cast<void>(snapshot);
     return std::unexpected{"no real-time audio backend is configured"};
 }
 

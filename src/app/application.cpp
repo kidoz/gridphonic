@@ -1,7 +1,10 @@
 #include "app/application.hpp"
 
+#include "audio/playback_snapshot.hpp"
+
 #include <array>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -70,9 +73,15 @@ std::expected<void, std::string> AppController::open(const std::filesystem::path
 
 std::expected<void, std::string> AppController::play_transport()
 {
-    auto result = playback_->start();
+    auto snapshot = audio::build_project_metronome_snapshot(project_);
     const std::array fields{
         LogField{.key = "backend", .value = std::string{playback_->backend_name()}}};
+    if (!snapshot) {
+        logger_->error("transport.lifecycle", "transport snapshot failed", fields);
+        return std::unexpected{snapshot.error()};
+    }
+
+    auto result = playback_->start(*snapshot);
     if (result) {
         logger_->info("transport.lifecycle", "transport started", fields);
     } else {
