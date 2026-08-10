@@ -2,40 +2,31 @@
 #include "app/logspine_logger.hpp"
 #include "app/services.hpp"
 #include "platform/metronome_player.hpp"
+#include "ui_editors.hpp"
+#include "ui_widgets.hpp"
 
-#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <ctorwire/ctorwire.hpp>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <nk/accessibility/accessible.h>
 #include <nk/accessibility/role.h>
-#include <nk/layout/box_layout.h>
 #include <nk/platform/application.h>
-#include <nk/platform/events.h>
-#include <nk/platform/key_codes.h>
 #include <nk/platform/window.h>
 #include <nk/platform/window_inspector.h>
-#include <nk/render/snapshot_context.h>
-#include <nk/text/font.h>
-#include <nk/ui_core/state_flags.h>
-#include <nk/ui_core/widget.h>
-#include <nk/widgets/button.h>
-#include <nk/widgets/check_box.h>
-#include <nk/widgets/label.h>
-#include <nk/widgets/progress_bar.h>
-#include <nk/widgets/slider.h>
-#include <nk/widgets/spin_button.h>
+#include <nk/style/theme.h>
+#include <nk/widgets/color_well.h>
+#include <nk/widgets/combo_box.h>
+#include <nk/widgets/dialog.h>
+#include <nk/widgets/segmented_control.h>
 #include <nk/widgets/split_view.h>
-#include <nk/widgets/status_bar.h>
-#include <nk/widgets/tab_bar.h>
-#include <nk/widgets/toolbar.h>
+#include <nk/widgets/switch_widget.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 template <> struct ctorwire::dependencies<gridphonic::app::AppController>
@@ -46,905 +37,738 @@ template <> struct ctorwire::dependencies<gridphonic::app::AppController>
 
 namespace {
 
-class Box final : public nk::Widget
+using namespace gridphonic::frontend;
+
+// Compact-density fixed dimensions from the handoff.
+constexpr float kTitlebar = 30.0F;
+constexpr float kToolbar = 46.0F;
+constexpr float kProjectStrip = 30.0F;
+constexpr float kStatusBar = 26.0F;
+constexpr float kTabBar = 34.0F;
+constexpr float kRenderStrip = 44.0F;
+constexpr float kOrderRow = 22.0F;
+constexpr float kInstRow = 24.0F;
+constexpr float kLeftSidebar = 264.0F;
+constexpr float kMixer = 316.0F;
+
+/// Shared UI wiring context. Held in a shared_ptr so dialog callbacks (theme
+/// switch) can rebuild the window contents safely.
+struct UiContext
 {
-  public:
-    [[nodiscard]] static std::shared_ptr<Box> horizontal(float spacing = 8.0F)
-    {
-        return create(nk::Orientation::Horizontal, spacing);
-    }
-
-    [[nodiscard]] static std::shared_ptr<Box> vertical(float spacing = 8.0F)
-    {
-        return create(nk::Orientation::Vertical, spacing);
-    }
-
-    void append(std::shared_ptr<nk::Widget> child)
-    {
-        append_child(std::move(child));
-    }
-
-  private:
-    Box() = default;
-
-    [[nodiscard]] static std::shared_ptr<Box> create(nk::Orientation orientation, float spacing)
-    {
-        auto box = std::shared_ptr<Box>(new Box());
-        auto layout = std::make_unique<nk::BoxLayout>(orientation);
-        layout->set_spacing(spacing);
-        box->set_layout_manager(std::move(layout));
-        return box;
-    }
+    Palette palette;
+    nk::Window* window = nullptr;
+    gridphonic::app::AppController* controller = nullptr;
+    gridphonic::app::IApplicationLogger* logger = nullptr;
+    std::function<void(bool /*dark*/)> set_scheme;
+    std::shared_ptr<StripWidget> status_bar;
 };
 
-class Hairline final : public nk::Widget
+// --- small helpers ----------------------------------------------------------
+
+[[nodiscard]] Segment sep(const Palette& p)
 {
-  public:
-    [[nodiscard]] static std::shared_ptr<Hairline> create(nk::Orientation orientation)
-    {
-        auto widget = std::shared_ptr<Hairline>(new Hairline(orientation));
-        widget->set_debug_name(orientation == nk::Orientation::Horizontal
-                                   ? "gridphonic.separator.horizontal"
-                                   : "gridphonic.separator.vertical");
-        if (orientation == nk::Orientation::Horizontal) {
-            widget->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-            widget->set_vertical_size_policy(nk::SizePolicy::Fixed);
+    return {"\xC2\xB7", mono(11.0F, nk::FontWeight::Regular), p.text_faint};
+}
+
+[[nodiscard]] std::shared_ptr<StripWidget> field_label(const Palette& p, std::string text)
+{
+    auto strip = StripWidget::create(p, 18.0F, nk::Color{0, 0, 0, 0});
+    strip->pad(0.0F).left(
+        {std::move(text), sans(10.5F, nk::FontWeight::SemiBold), p.text_tertiary});
+    return strip;
+}
+
+void log_action(gridphonic::app::IApplicationLogger& logger, std::string_view action)
+{
+    const std::array fields{
+        gridphonic::app::LogField{.key = "action", .value = std::string{action}}};
+    logger.info("ui.action", "frontend action", fields);
+}
+
+void open_preferences(const std::shared_ptr<UiContext>& ctx);
+void open_export(const std::shared_ptr<UiContext>& ctx);
+std::shared_ptr<nk::Widget> build_workstation(const std::shared_ptr<UiContext>& ctx);
+
+// --- Titlebar ---------------------------------------------------------------
+
+[[nodiscard]] std::shared_ptr<nk::Widget> build_titlebar(const std::shared_ptr<UiContext>& ctx)
+{
+    const auto& p = ctx->palette;
+    auto bar = Box::horizontal(8.0F);
+    bar->background(p.bg_titlebar).bottom_hairline(p.border_hairline).fixed_height(kTitlebar);
+    bar->set_padding(nk::Insets::symmetric(0.0F, 12.0F));
+    bar->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    bar->ensure_accessible().set_role(nk::AccessibleRole::Window);
+    bar->ensure_accessible().set_name("Gridphonic");
+
+    bar->append(GlyphBox::create(p, 15.0F));
+    auto title = StripWidget::create(p, kTitlebar, nk::Color{0, 0, 0, 0});
+    title->pad(2.0F).left({"Gridphonic", sans(11.5F, nk::FontWeight::SemiBold), p.text_primary});
+    title->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    bar->append(title);
+
+    auto prefs = PushButton::create(p, "Preferences", PushButton::Style::Ghost);
+    prefs->set_fixed_height(22.0F);
+    (void)prefs->on_clicked().connect([ctx] { open_preferences(ctx); });
+    bar->append(prefs);
+    return bar;
+}
+
+// --- Toolbar / transport ----------------------------------------------------
+
+[[nodiscard]] std::shared_ptr<nk::Widget> build_toolbar(const std::shared_ptr<UiContext>& ctx)
+{
+    const auto& p = ctx->palette;
+    auto bar = Box::horizontal(8.0F);
+    bar->background(p.bg_toolbar).bottom_hairline(p.border_hairline).fixed_height(kToolbar);
+    bar->set_padding(nk::Insets::symmetric(0.0F, 12.0F));
+    bar->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    bar->ensure_accessible().set_role(nk::AccessibleRole::Toolbar);
+    bar->ensure_accessible().set_name("Transport");
+
+    auto add = [&](std::shared_ptr<nk::Widget> w) { bar->append(std::move(w)); };
+
+    auto new_btn = PushButton::create(p, "New");
+    auto open_btn = PushButton::create(p, "Open");
+    auto save_btn = PushButton::create(p, "Save");
+    (void)new_btn->on_clicked().connect([ctx] { log_action(*ctx->logger, "project.new"); });
+    (void)open_btn->on_clicked().connect([ctx] { log_action(*ctx->logger, "project.open"); });
+    (void)save_btn->on_clicked().connect([ctx] { log_action(*ctx->logger, "project.save"); });
+    add(new_btn);
+    add(open_btn);
+    add(save_btn);
+    add(Hairline::create(nk::Orientation::Vertical, p.border_hairline));
+
+    auto play = PushButton::create(p, "\xE2\x96\xB6", PushButton::Style::AccentOutline, true);
+    auto stop = PushButton::create(p, "\xE2\x96\xA0", PushButton::Style::Raised, true);
+    auto loop = PushButton::create(p, "\xE2\x86\xBB", PushButton::Style::Toggle, true);
+    loop->set_active(true);
+    play->ensure_accessible().set_name("Play");
+    stop->ensure_accessible().set_name("Stop");
+    loop->ensure_accessible().set_name("Loop");
+
+    (void)play->on_clicked().connect([ctx, play] {
+        const bool now_playing = !play->active();
+        play->set_active(now_playing);
+        if (now_playing) {
+            play->set_style(PushButton::Style::Primary);
+            play->set_text("II");
+            const auto play_result = ctx->controller->play_transport();
+            if (!play_result) {
+                const std::array fields{
+                    gridphonic::app::LogField{.key = "error", .value = play_result.error()}};
+                ctx->logger->error("ui.transport", "transport.play failed", fields);
+            }
+            if (ctx->status_bar) {
+                ctx->status_bar->set_left({{"Playing", sans(11.0F, nk::FontWeight::Medium),
+                                            ctx->palette.text_secondary}});
+            }
         } else {
-            widget->set_horizontal_size_policy(nk::SizePolicy::Fixed);
-            widget->set_vertical_size_policy(nk::SizePolicy::Expanding);
+            play->set_style(PushButton::Style::AccentOutline);
+            play->set_text("\xE2\x96\xB6");
+            ctx->controller->stop_transport();
         }
-        auto& accessible = widget->ensure_accessible();
-        accessible.set_role(nk::AccessibleRole::Separator);
-        accessible.set_hidden(true);
-        return widget;
-    }
+        log_action(*ctx->logger, now_playing ? "transport.play" : "transport.pause");
+    });
+    (void)stop->on_clicked().connect([ctx, play] {
+        play->set_active(false);
+        play->set_style(PushButton::Style::AccentOutline);
+        play->set_text("\xE2\x96\xB6");
+        ctx->controller->stop_transport();
+        log_action(*ctx->logger, "transport.stop");
+    });
+    (void)loop->on_clicked().connect([ctx, loop] {
+        loop->set_active(!loop->active());
+        log_action(*ctx->logger, "transport.loop");
+    });
+    add(play);
+    add(stop);
+    add(loop);
+    add(Hairline::create(nk::Orientation::Vertical, p.border_hairline));
 
-    [[nodiscard]] nk::SizeRequest measure(const nk::Constraints& /*constraints*/) const override
-    {
-        if (orientation_ == nk::Orientation::Horizontal) {
-            return {1.0F, 1.0F, 1.0F, 1.0F};
-        }
-        return {1.0F, 20.0F, 1.0F, 20.0F};
-    }
+    auto bpm_label = StripWidget::create(p, kToolbar, nk::Color{0, 0, 0, 0});
+    bpm_label->pad(2.0F).left({"BPM", sans(10.5F, nk::FontWeight::SemiBold), p.text_tertiary});
+    bpm_label->fixed_width(34.0F);
+    add(bpm_label);
+    add(Stepper::create(p, 140.0, 20.0, 300.0, 1.0));
 
-    void snapshot(nk::SnapshotContext& ctx) const override
-    {
-        ctx.add_color_rect(allocation(),
-                           theme_color("color", nk::Color{0.85F, 0.86F, 0.88F, 1.0F}));
-    }
+    auto spacer = Box::horizontal();
+    spacer->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    add(spacer);
 
-  private:
-    explicit Hairline(nk::Orientation orientation) : orientation_(orientation) {}
+    auto render = PushButton::create(p, "Render WAV", PushButton::Style::AccentOutline);
+    (void)render->on_clicked().connect([ctx] {
+        log_action(*ctx->logger, "render.wav");
+        open_export(ctx);
+    });
+    add(render);
+    return bar;
+}
 
-    nk::Orientation orientation_;
-};
+// --- Project strip ----------------------------------------------------------
 
-class Inset final : public nk::Widget
+[[nodiscard]] std::shared_ptr<nk::Widget> build_project_strip(const std::shared_ptr<UiContext>& ctx)
 {
-  public:
-    [[nodiscard]] static std::shared_ptr<Inset> create(std::shared_ptr<nk::Widget> child,
-                                                       nk::Insets padding)
-    {
-        auto widget = std::shared_ptr<Inset>(new Inset(padding));
-        widget->append_child(std::move(child));
-        return widget;
+    const auto& p = ctx->palette;
+    auto strip = StripWidget::create(p, kProjectStrip, p.bg_panel);
+    strip->pad(12.0F).bottom_hairline(p.border_hairline);
+    const auto meta = mono(11.0F, nk::FontWeight::Regular);
+    const auto meta_b = mono(11.0F, nk::FontWeight::SemiBold);
+    strip->left(
+        {ctx->controller->project().metadata().title + ".gridphonic", meta_b, p.text_secondary});
+    strip->left(sep(p));
+    strip->left({"Pattern", meta, p.text_dim});
+    strip->left({"00", meta_b, p.accent});
+    strip->left(sep(p));
+    strip->left({"4/4", meta, p.text_tertiary});
+    strip->left(sep(p));
+    strip->left({"140 BPM", meta, p.text_tertiary});
+    strip->left(sep(p));
+    strip->left({"48 kHz", meta, p.text_tertiary});
+    strip->right({"Bar 002 \xC2\xB7 Row 04", meta, p.text_dim});
+    strip->right({"\xE2\x96\xB6 00:00:04.20", meta, p.text_secondary});
+    strip->ensure_accessible().set_role(nk::AccessibleRole::Status);
+    strip->ensure_accessible().set_name("Project status");
+    return strip;
+}
+
+// --- Left sidebar: song order + instruments ---------------------------------
+
+/// Wire mutual-exclusive selection across a set of ListRows.
+void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>& rows)
+{
+    for (std::size_t i = 0; i < rows->size(); ++i) {
+        auto row = (*rows)[i];
+        (void)row->on_clicked().connect([rows, row] {
+            for (const auto& other : *rows) {
+                other->set_selected(other == row);
+            }
+        });
     }
+}
 
-    [[nodiscard]] nk::SizeRequest measure(const nk::Constraints& constraints) const override
+[[nodiscard]] std::shared_ptr<nk::Widget> build_left_sidebar(const std::shared_ptr<UiContext>& ctx)
+{
+    const auto& p = ctx->palette;
+    auto side = Box::vertical(0.0F);
+    side->background(p.bg_panel).fixed_width(kLeftSidebar);
+    side->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    side->ensure_accessible().set_role(nk::AccessibleRole::None);
+
+    side->append(section_header(p, "SONG ORDER", "07"));
+    auto order = Box::vertical(0.0F);
+    order->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    order->ensure_accessible().set_role(nk::AccessibleRole::List);
+    order->ensure_accessible().set_name("Song order");
+    auto order_rows = std::make_shared<std::vector<std::shared_ptr<ListRow>>>();
+    struct OrderEntry
     {
-        const auto children = this->children();
-        if (children.empty() || children.front() == nullptr) {
-            return {};
-        }
-
-        const float horizontal = padding_.left + padding_.right;
-        const float vertical = padding_.top + padding_.bottom;
-        const nk::Constraints child_constraints{
-            std::max(0.0F, constraints.min_width - horizontal),
-            std::max(0.0F, constraints.min_height - vertical),
-            std::max(0.0F, constraints.max_width - horizontal),
-            std::max(0.0F, constraints.max_height - vertical),
-        };
-        const auto request = children.front()->measure_for_diagnostics(child_constraints);
-        return {
-            request.minimum_width + horizontal,
-            request.minimum_height + vertical,
-            request.natural_width + horizontal,
-            request.natural_height + vertical,
-        };
+        const char* index;
+        const char* pat;
+        bool playing;
+    };
+    const std::array<OrderEntry, 7> order_data{{{"00", "Pattern 00", true},
+                                                {"01", "Pattern 01", false},
+                                                {"02", "Pattern 00", false},
+                                                {"03", "Pattern 02", false},
+                                                {"04", "Pattern 00", false},
+                                                {"05", "Pattern 03", false},
+                                                {"06", "Pattern 01", false}}};
+    for (const auto& e : order_data) {
+        ListRow::Spec spec;
+        spec.index = e.index;
+        spec.primary = e.pat;
+        spec.has_dot = true;
+        spec.dot_active = e.playing;
+        spec.mono_primary = true;
+        spec.height = kOrderRow;
+        auto row = ListRow::create(p, spec);
+        order_rows->push_back(row);
+        order->append(row);
     }
+    (*order_rows)[0]->set_selected(true);
+    wire_selection(order_rows);
+    side->append(order);
 
-    void allocate(const nk::Rect& allocation) override
+    side->append(Hairline::create(nk::Orientation::Horizontal, p.border_hairline));
+    side->append(section_header(p, "INSTRUMENTS", "08"));
+    auto insts = Box::vertical(0.0F);
+    insts->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    insts->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    insts->ensure_accessible().set_role(nk::AccessibleRole::List);
+    insts->ensure_accessible().set_name("Instruments");
+    auto inst_rows = std::make_shared<std::vector<std::shared_ptr<ListRow>>>();
+    struct Inst
     {
-        nk::Widget::allocate(allocation);
-        const auto children = this->children();
-        if (children.empty() || children.front() == nullptr) {
-            return;
-        }
+        const char* index;
+        const char* name;
+        const char* kind;
+        bool syn;
+    };
+    const std::array<Inst, 8> inst_data{{{"01", "Kick 909", "SMP", false},
+                                         {"02", "Snare Rim", "SMP", false},
+                                         {"03", "Hat Closed", "SMP", false},
+                                         {"04", "Sub Bass", "SYN", true},
+                                         {"05", "Reese Bass", "SYN", true},
+                                         {"06", "Chord Pad", "SYN", true},
+                                         {"07", "Lead Saw", "SYN", true},
+                                         {"08", "FX Riser", "SMP", false}}};
+    for (const auto& e : inst_data) {
+        ListRow::Spec spec;
+        spec.index = e.index;
+        spec.primary = e.name;
+        spec.badge = e.kind;
+        spec.badge_accent = e.syn;
+        spec.height = kInstRow;
+        auto row = ListRow::create(p, spec);
+        inst_rows->push_back(row);
+        insts->append(row);
+    }
+    (*inst_rows)[3]->set_selected(true);
+    wire_selection(inst_rows);
+    side->append(insts);
 
-        children.front()->allocate({
-            allocation.x + padding_.left,
-            allocation.y + padding_.top,
-            std::max(0.0F, allocation.width - padding_.left - padding_.right),
-            std::max(0.0F, allocation.height - padding_.top - padding_.bottom),
+    auto footer = Box::horizontal(8.0F);
+    footer->top_hairline(p.border_hairline).fixed_height(40.0F);
+    footer->set_padding(nk::Insets::symmetric(7.0F, 10.0F));
+    footer->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    footer->append(PushButton::create(p, "+ Add"));
+    footer->append(PushButton::create(p, "Assign \xE2\x96\xB8"));
+    side->append(footer);
+    return side;
+}
+
+// --- Center: editors --------------------------------------------------------
+
+[[nodiscard]] std::shared_ptr<nk::Widget> build_piano_pane(const Palette& p)
+{
+    auto pane = Box::vertical(0.0F);
+    pane->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    pane->set_vertical_size_policy(nk::SizePolicy::Expanding);
+
+    auto toolbar = StripWidget::create(p, 30.0F, p.bg_titlebar);
+    toolbar->pad(12.0F).bottom_hairline(p.border_hairline);
+    const auto f = mono(10.5F, nk::FontWeight::Regular);
+    toolbar->left({"Snap 1/16", f, p.text_tertiary});
+    toolbar->left(sep(p));
+    toolbar->left({"Grid 4/4", f, p.text_tertiary});
+    toolbar->left(sep(p));
+    toolbar->left({"Len 1 bar", f, p.text_tertiary});
+    toolbar->left(sep(p));
+    toolbar->left({"Vel 100", f, p.text_tertiary});
+    toolbar->right({"Zoom \xE2\x8A\x9F \xE2\x8A\x9E", f, p.text_dim});
+    pane->append(toolbar);
+    pane->append(PianoRoll::create(p));
+    return pane;
+}
+
+[[nodiscard]] std::shared_ptr<nk::Widget> build_center(const std::shared_ptr<UiContext>& ctx)
+{
+    const auto& p = ctx->palette;
+    auto center = Box::vertical(0.0F);
+    center->background(p.bg_window);
+    center->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    center->set_vertical_size_policy(nk::SizePolicy::Expanding);
+
+    // Tab bar row.
+    auto tab_row = Box::horizontal(0.0F);
+    tab_row->background(p.bg_titlebar).bottom_hairline(p.border_hairline).fixed_height(kTabBar);
+    tab_row->set_padding(nk::Insets::symmetric(0.0F, 8.0F));
+    tab_row->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    auto tabs = TabStrip::create(p, {"Tracker", "Piano Roll", "Automation"});
+    tab_row->append(tabs);
+    auto tab_status = StripWidget::create(p, kTabBar, nk::Color{0, 0, 0, 0});
+    tab_status->pad(8.0F).lead_dot(p.accent);
+    tab_status->fixed_width(170.0F);
+    const auto sf = mono(10.5F, nk::FontWeight::Regular);
+    tab_status->left({"OCT 4", sf, p.text_dim});
+    tab_status->left(sep(p));
+    tab_status->left({"STEP 1", sf, p.text_dim});
+    tab_status->left(sep(p));
+    tab_status->left({"REC", sf, p.accent});
+    tab_row->append(tab_status);
+    center->append(tab_row);
+
+    // Editor body (visibility-swapped panes).
+    auto body = Box::vertical(0.0F);
+    body->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    body->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    auto tracker = TrackerGrid::create(p);
+    auto piano = build_piano_pane(p);
+    piano->set_visible(false);
+    auto automation = StripWidget::create(p, 40.0F, p.bg_grid);
+    automation->pad(16.0F).left(
+        {"Automation lane \xE2\x80\x94 Volume \xC2\xB7 -3.0 dB \xE2\x86\x92 0.0 dB",
+         mono(11.0F, nk::FontWeight::Regular), p.text_dim});
+    automation->set_visible(false);
+    automation->set_vertical_size_policy(nk::SizePolicy::Expanding);
+
+    if (ctx->status_bar) {
+        auto status = ctx->status_bar;
+        auto pal = p;
+        (void)tracker->on_selection_changed().connect([status, pal](const std::string& s) {
+            status->set_right({{"Sel: " + s, mono(11.0F, nk::FontWeight::Regular), pal.text_dim}});
         });
     }
 
-  private:
-    explicit Inset(nk::Insets padding) : padding_(padding) {}
+    (void)tabs->on_selection_changed().connect([tracker, piano, automation](int index) {
+        tracker->set_visible(index == 0);
+        piano->set_visible(index == 1);
+        automation->set_visible(index == 2);
+    });
+    body->append(tracker);
+    body->append(piano);
+    body->append(automation);
+    center->append(body);
 
-    nk::Insets padding_;
-};
-
-class TrackerGrid final : public nk::Widget
-{
-  public:
-    [[nodiscard]] static std::shared_ptr<TrackerGrid> create()
-    {
-        auto widget = std::shared_ptr<TrackerGrid>(new TrackerGrid());
-        widget->set_debug_name("gridphonic.tracker_grid");
-        widget->set_focusable(true);
-        widget->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-        widget->set_vertical_size_policy(nk::SizePolicy::Expanding);
-        auto& accessible = widget->ensure_accessible();
-        accessible.set_role(nk::AccessibleRole::Grid);
-        accessible.set_name("Tracker pattern editor");
-        accessible.set_description("Pattern 00, 16 rows, 4 channels, selected row 0 channel 1");
-        return widget;
-    }
-
-    [[nodiscard]] nk::SizeRequest measure(const nk::Constraints& constraints) const override
-    {
-        const nk::Size natural{780.0F, header_height_ + (row_height_ * row_count_) + 2.0F};
-        const nk::Size minimum{520.0F, header_height_ + (row_height_ * 8.0F) + 2.0F};
-        const auto constrained_natural = constraints.constrain(natural);
-        return {
-            std::min(minimum.width, constrained_natural.width),
-            std::min(minimum.height, constrained_natural.height),
-            constrained_natural.width,
-            constrained_natural.height,
-        };
-    }
-
-    bool handle_mouse_event(const nk::MouseEvent& event) override
-    {
-        if (event.button != 1 || event.type != nk::MouseEvent::Type::Press ||
-            !allocation().contains({event.x, event.y})) {
-            return false;
-        }
-
-        grab_focus();
-        const float local_x = event.x - allocation().x;
-        const float local_y = event.y - allocation().y;
-        if (local_y < header_height_) {
-            return true;
-        }
-
-        const auto row = static_cast<std::size_t>(std::clamp(
-            std::floor((local_y - header_height_) / row_height_), 0.0F, row_count_ - 1.0F));
-        std::size_t channel = 0;
-        for (std::size_t index = 0; index < channel_count_; ++index) {
-            const float start = row_number_width_ + (channel_width_ * static_cast<float>(index));
-            if (local_x >= start && local_x < start + channel_width_) {
-                channel = index;
-                break;
-            }
-        }
-        set_selection(row, channel);
-        return true;
-    }
-
-    bool handle_key_event(const nk::KeyEvent& event) override
-    {
-        if (event.type != nk::KeyEvent::Type::Press) {
-            return false;
-        }
-
-        switch (event.key) {
-        case nk::KeyCode::Left:
-            set_selection(selected_row_, selected_channel_ == 0 ? 0 : selected_channel_ - 1);
-            return true;
-        case nk::KeyCode::Right:
-            set_selection(selected_row_, std::min(selected_channel_ + 1, channel_count_ - 1));
-            return true;
-        case nk::KeyCode::Up:
-            set_selection(selected_row_ == 0 ? 0 : selected_row_ - 1, selected_channel_);
-            return true;
-        case nk::KeyCode::Down:
-            set_selection(std::min(selected_row_ + 1, row_count_ - 1), selected_channel_);
-            return true;
-        case nk::KeyCode::PageUp:
-            set_selection(selected_row_ > 8 ? selected_row_ - 8 : 0, selected_channel_);
-            return true;
-        case nk::KeyCode::PageDown:
-            set_selection(std::min(selected_row_ + 8, row_count_ - 1), selected_channel_);
-            return true;
-        case nk::KeyCode::Home:
-            set_selection(0, 0);
-            return true;
-        case nk::KeyCode::End:
-            set_selection(row_count_ - 1, channel_count_ - 1);
-            return true;
-        case nk::KeyCode::Return:
-            edit_armed_ = !edit_armed_;
-            queue_redraw();
-            return true;
-        case nk::KeyCode::Escape:
-            edit_armed_ = false;
-            queue_redraw();
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    void snapshot(nk::SnapshotContext& ctx) const override
-    {
-        const auto bounds = allocation();
-        const auto grid_width = std::max(0.0F, bounds.width);
-        const float visible_height =
-            std::min(bounds.height, header_height_ + (row_height_ * row_count_) + 1.0F);
-
-        ctx.add_color_rect(bounds, nk::Color::from_rgb(250, 251, 253));
-        ctx.add_color_rect({bounds.x, bounds.y, grid_width, header_height_},
-                           nk::Color::from_rgb(238, 241, 247));
-        ctx.add_color_rect({bounds.x, bounds.y + header_height_ - 1.0F, grid_width, 1.0F},
-                           nk::Color::from_rgb(203, 210, 222));
-
-        draw_headers(ctx, bounds);
-        draw_rows(ctx, bounds);
-        draw_grid_lines(ctx, bounds, visible_height);
-
-        if (nk::has_flag(state_flags(), nk::StateFlags::Focused)) {
-            ctx.add_border(bounds, nk::Color{0.18F, 0.45F, 0.9F, 1.0F}, 2.0F, 4.0F);
-        }
-    }
-
-  private:
-    struct Cell
-    {
-        std::string_view note = "---";
-        std::string_view instrument = "--";
-        std::string_view velocity = "---";
-        std::string_view effect = "---";
-    };
-
-    using Row = std::array<Cell, 4>;
-
-    TrackerGrid()
-    {
-        rows_ = {{
-            Row{Cell{"C-4", "01", "v80", "---"}, Cell{}, Cell{}, Cell{}},
-            Row{Cell{}, Cell{"G-4", "02", "v70", "---"}, Cell{}, Cell{}},
-            Row{Cell{"E-4", "01", "v76", "---"}, Cell{}, Cell{"B-3", "02", "v64", "---"}, Cell{}},
-            Row{Cell{}, Cell{}, Cell{}, Cell{"D-4", "02", "v72", "---"}},
-            Row{Cell{"G-4", "01", "v78", "---"}, Cell{"C-4", "02", "v68", "---"}, Cell{}, Cell{}},
-            Row{Cell{}, Cell{}, Cell{}, Cell{}},
-            Row{Cell{"C-5", "01", "v82", "---"}, Cell{}, Cell{"E-4", "02", "v65", "---"}, Cell{}},
-            Row{Cell{}, Cell{}, Cell{}, Cell{}},
-            Row{Cell{}, Cell{"A-4", "02", "v70", "D04"}, Cell{}, Cell{}},
-            Row{Cell{"F-4", "01", "v74", "---"}, Cell{}, Cell{}, Cell{"C-4", "02", "v66", "---"}},
-            Row{Cell{}, Cell{}, Cell{}, Cell{}},
-            Row{Cell{"C-4", "01", "v82", "---"}, Cell{"G-3", "02", "v69", "---"}, Cell{}, Cell{}},
-            Row{Cell{}, Cell{}, Cell{"F-4", "02", "v68", "A02"}, Cell{}},
-            Row{Cell{}, Cell{}, Cell{}, Cell{}},
-            Row{Cell{"D-4", "01", "v76", "---"}, Cell{}, Cell{}, Cell{"A-3", "02", "v62", "---"}},
-            Row{Cell{}, Cell{}, Cell{}, Cell{}},
-        }};
-    }
-
-    [[nodiscard]] static nk::FontDescriptor tracker_font()
-    {
-        return nk::FontDescriptor{
-            .family = "Menlo",
-            .size = 13.0F,
-            .weight = nk::FontWeight::Regular,
-        };
-    }
-
-    [[nodiscard]] static nk::FontDescriptor header_font()
-    {
-        return nk::FontDescriptor{
-            .family = {},
-            .size = 12.5F,
-            .weight = nk::FontWeight::Medium,
-        };
-    }
-
-    void set_selection(std::size_t row, std::size_t channel)
-    {
-        selected_row_ = std::min(row, row_count_ - 1);
-        selected_channel_ = std::min(channel, channel_count_ - 1);
-        edit_armed_ = false;
-        ensure_accessible().set_description("Pattern 00, selected row " +
-                                            std::to_string(selected_row_) + " channel " +
-                                            std::to_string(selected_channel_ + 1));
-        queue_redraw();
-    }
-
-    void draw_headers(nk::SnapshotContext& ctx, nk::Rect bounds) const
-    {
-        ctx.add_text({bounds.x + 12.0F, bounds.y + 9.0F}, "Row", nk::Color::from_rgb(81, 88, 103),
-                     header_font());
-
-        for (std::size_t channel = 0; channel < channel_count_; ++channel) {
-            const float x =
-                bounds.x + row_number_width_ + (channel_width_ * static_cast<float>(channel));
-            const auto text_color = channel == muted_channel_ ? nk::Color::from_rgb(135, 143, 158)
-                                                              : nk::Color::from_rgb(64, 72, 88);
-            ctx.add_text({x + 12.0F, bounds.y + 9.0F}, "Ch" + std::to_string(channel + 1),
-                         text_color, header_font());
-        }
-    }
-
-    void draw_rows(nk::SnapshotContext& ctx, nk::Rect bounds) const
-    {
-        const auto font = tracker_font();
-        for (std::size_t row = 0; row < row_count_; ++row) {
-            const float y = bounds.y + header_height_ + (row_height_ * static_cast<float>(row));
-            const bool is_playhead = row == playhead_row_;
-            const bool is_selected_row = row == selected_row_;
-            const bool phrase_boundary = row % 4 == 0;
-
-            if (phrase_boundary) {
-                ctx.add_color_rect({bounds.x, y, bounds.width, row_height_},
-                                   nk::Color::from_rgb(246, 248, 252));
-            }
-            if (is_playhead) {
-                ctx.add_color_rect({bounds.x, y, bounds.width, row_height_},
-                                   nk::Color{0.15F, 0.47F, 0.9F, 0.10F});
-                ctx.add_color_rect({bounds.x, y, 3.0F, row_height_},
-                                   nk::Color{0.15F, 0.47F, 0.9F, 1.0F});
-            }
-            if (is_selected_row) {
-                ctx.add_color_rect({bounds.x, y, bounds.width, row_height_},
-                                   nk::Color{0.11F, 0.35F, 0.72F, 0.08F});
-            }
-
-            const std::string row_label = format_row(row);
-            ctx.add_text({bounds.x + 12.0F, y + 5.0F}, row_label,
-                         row == playhead_row_ ? nk::Color::from_rgb(22, 84, 160)
-                                              : nk::Color::from_rgb(89, 96, 111),
-                         font);
-
-            for (std::size_t channel = 0; channel < channel_count_; ++channel) {
-                draw_cell(ctx, bounds, row, channel, y);
-            }
-        }
-    }
-
-    void draw_cell(nk::SnapshotContext& ctx, nk::Rect bounds, std::size_t row, std::size_t channel,
-                   float row_y) const
-    {
-        const float x =
-            bounds.x + row_number_width_ + (channel_width_ * static_cast<float>(channel));
-        const bool selected = row == selected_row_ && channel == selected_channel_;
-        const bool muted = channel == muted_channel_;
-        if (muted) {
-            ctx.add_color_rect({x, row_y, channel_width_, row_height_},
-                               nk::Color{0.64F, 0.69F, 0.76F, 0.10F});
-        }
-        if (selected) {
-            ctx.add_rounded_rect(
-                {x + 4.0F, row_y + 3.0F, channel_width_ - 8.0F, row_height_ - 6.0F},
-                edit_armed_ ? nk::Color{0.99F, 0.82F, 0.35F, 0.28F}
-                            : nk::Color{0.18F, 0.45F, 0.9F, 0.18F},
-                4.0F);
-            ctx.add_border({x + 4.0F, row_y + 3.0F, channel_width_ - 8.0F, row_height_ - 6.0F},
-                           edit_armed_ ? nk::Color::from_rgb(206, 135, 17)
-                                       : nk::Color::from_rgb(47, 116, 224),
-                           1.0F, 4.0F);
-        }
-
-        const auto& cell = rows_[row][channel];
-        const std::string text = std::string{cell.note} + " " + std::string{cell.instrument} + " " +
-                                 std::string{cell.velocity} + " " + std::string{cell.effect};
-        const auto color = muted                ? nk::Color::from_rgb(130, 138, 150)
-                           : cell.note == "---" ? nk::Color::from_rgb(109, 118, 132)
-                                                : nk::Color::from_rgb(20, 25, 32);
-        ctx.add_text({x + 12.0F, row_y + 5.0F}, text, color, tracker_font());
-    }
-
-    void draw_grid_lines(nk::SnapshotContext& ctx, nk::Rect bounds, float visible_height) const
-    {
-        const float bottom = bounds.y + visible_height;
-        ctx.add_color_rect({bounds.x, bounds.y, bounds.width, 1.0F},
-                           nk::Color::from_rgb(210, 216, 226));
-        ctx.add_color_rect({bounds.x, bottom - 1.0F, bounds.width, 1.0F},
-                           nk::Color::from_rgb(210, 216, 226));
-
-        for (std::size_t row = 0; row <= row_count_; ++row) {
-            const float y = bounds.y + header_height_ + (row_height_ * static_cast<float>(row));
-            const auto color = row % 4 == 0 ? nk::Color::from_rgb(212, 219, 230)
-                                            : nk::Color::from_rgb(232, 236, 243);
-            ctx.add_color_rect({bounds.x, y, bounds.width, 1.0F}, color);
-        }
-
-        ctx.add_color_rect({bounds.x + row_number_width_, bounds.y, 1.0F, visible_height},
-                           nk::Color::from_rgb(205, 212, 224));
-        for (std::size_t channel = 1; channel < channel_count_; ++channel) {
-            const float x =
-                bounds.x + row_number_width_ + (channel_width_ * static_cast<float>(channel));
-            ctx.add_color_rect({x, bounds.y, 1.0F, visible_height},
-                               nk::Color::from_rgb(221, 226, 235));
-        }
-    }
-
-    [[nodiscard]] static std::string format_row(std::size_t row)
-    {
-        const auto value = static_cast<unsigned int>(row);
-        constexpr std::string_view digits = "0123456789ABCDEF";
-        std::string text(3, '0');
-        text[1] = digits[(value >> 4U) & 0xFU];
-        text[2] = digits[value & 0xFU];
-        return text;
-    }
-
-    static constexpr std::size_t row_count_ = 16;
-    static constexpr std::size_t channel_count_ = 4;
-    static constexpr float row_number_width_ = 56.0F;
-    static constexpr float channel_width_ = 158.0F;
-    static constexpr float header_height_ = 36.0F;
-    static constexpr float row_height_ = 27.0F;
-    static constexpr std::size_t playhead_row_ = 2;
-    static constexpr std::size_t muted_channel_ = 2;
-
-    std::array<Row, row_count_> rows_{};
-    std::size_t selected_row_ = 0;
-    std::size_t selected_channel_ = 0;
-    bool edit_armed_ = false;
-};
-
-[[nodiscard]] std::shared_ptr<nk::Label> label(std::string text, std::string_view debug_name,
-                                               nk::AccessibleRole role = nk::AccessibleRole::Label)
-{
-    auto widget = nk::Label::create(std::move(text));
-    widget->set_debug_name(debug_name);
-    auto& accessible = widget->ensure_accessible();
-    accessible.set_role(role);
-    accessible.set_name(std::string{widget->text()});
-    return widget;
+    // Render strip.
+    auto render = Box::horizontal(10.0F);
+    render->background(p.bg_panel).top_hairline(p.border_hairline).fixed_height(kRenderStrip);
+    render->set_padding(nk::Insets::symmetric(0.0F, 12.0F));
+    render->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    auto export_btn = PushButton::create(p, "\xE2\x86\x93 Export", PushButton::Style::Primary);
+    (void)export_btn->on_clicked().connect([ctx] { open_export(ctx); });
+    render->append(export_btn);
+    auto progress = ProgressBarW::create(p);
+    progress->set_fraction(0.0F);
+    progress->ensure_accessible().set_name("Render progress");
+    render->append(progress);
+    auto chips = StripWidget::create(p, kRenderStrip, nk::Color{0, 0, 0, 0});
+    chips->fixed_width(230.0F);
+    const auto cf = mono(10.0F, nk::FontWeight::SemiBold);
+    chips->left({"Idle", sans(11.0F, nk::FontWeight::Medium), p.text_tertiary});
+    chips->right({"TPDF off", cf, p.text_dim});
+    chips->right(sep(p));
+    chips->right({"Float 32-bit", cf, p.text_dim});
+    render->append(chips);
+    center->append(render);
+    return center;
 }
 
-[[nodiscard]] std::shared_ptr<nk::Button> button(std::string text, std::string_view debug_name)
+// --- Mixer ------------------------------------------------------------------
+
+[[nodiscard]] std::shared_ptr<nk::Widget> build_mixer(const std::shared_ptr<UiContext>& ctx)
 {
-    auto widget = nk::Button::create(std::move(text));
-    widget->set_debug_name(debug_name);
-    auto& accessible = widget->ensure_accessible();
-    accessible.set_role(nk::AccessibleRole::Button);
-    accessible.set_name(std::string{widget->label()});
-    return widget;
+    const auto& p = ctx->palette;
+    auto panel = Box::vertical(0.0F);
+    panel->background(p.bg_panel).fixed_width(kMixer);
+    panel->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    panel->append(section_header(p, "MIXER", ""));
+
+    auto strips = Box::horizontal(6.0F);
+    strips->set_padding(nk::Insets::symmetric(10.0F, 10.0F));
+    strips->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+
+    const std::array<MixerStrip::Config, 5> cfgs{{
+        {"Drums", 0.82F, 0.0F, "-3.0", "C", false, false, false},
+        {"Bass", 0.63F, 0.0F, "-6.0", "C", false, false, false},
+        {"Chord", 0.0F, 0.0F, "-8.5", "L20", true, false, false},
+        {"Lead", 0.72F, 0.0F, "-4.0", "R15", false, true, false},
+        {"Master", 0.76F, 0.70F, "-2.0", "", false, false, true},
+    }};
+    for (const auto& cfg : cfgs) {
+        strips->append(MixerStrip::create(p, cfg));
+    }
+    panel->append(strips);
+
+    auto spacer = Box::vertical();
+    spacer->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    panel->append(spacer);
+    return panel;
 }
 
-[[nodiscard]] std::shared_ptr<nk::CheckBox> checkbox(std::string text, std::string_view debug_name,
-                                                     bool checked)
+// --- Status bar -------------------------------------------------------------
+
+[[nodiscard]] std::shared_ptr<StripWidget> build_status_bar(const std::shared_ptr<UiContext>& ctx)
 {
-    auto widget = nk::CheckBox::create(std::move(text));
-    widget->set_checked(checked);
-    widget->set_debug_name(debug_name);
-    auto& accessible = widget->ensure_accessible();
-    accessible.set_role(nk::AccessibleRole::CheckBox);
-    accessible.set_name(std::string{widget->label()});
-    return widget;
+    const auto& p = ctx->palette;
+    auto bar = StripWidget::create(p, kStatusBar, p.bg_panel);
+    bar->pad(12.0F).top_hairline(p.border_hairline).lead_dot(p.state_ok);
+    const auto f = mono(11.0F, nk::FontWeight::Regular);
+    bar->left({"Ready", sans(11.0F, nk::FontWeight::Medium), p.text_secondary});
+    bar->left(sep(p));
+    bar->left({std::string{ctx->controller->playback_backend_name()}, f, p.text_tertiary});
+    bar->left(sep(p));
+    bar->left({"48 kHz \xC2\xB7 256", f, p.text_tertiary});
+    bar->left(sep(p));
+    bar->left({"0 xruns", f, p.text_tertiary});
+    bar->right({"Sel: CH4 \xC2\xB7 Row 06 \xC2\xB7 C-5 06 48 A08", f, p.text_dim});
+    bar->ensure_accessible().set_role(nk::AccessibleRole::Status);
+    bar->ensure_accessible().set_name("Application status");
+    return bar;
 }
 
-[[nodiscard]] std::shared_ptr<nk::Widget> separator(nk::Orientation orientation)
+// --- Root -------------------------------------------------------------------
+
+[[nodiscard]] std::shared_ptr<nk::Widget> build_workstation(const std::shared_ptr<UiContext>& ctx)
 {
-    return Hairline::create(orientation);
+    const auto& p = ctx->palette;
+    ctx->status_bar = build_status_bar(ctx);
+
+    auto center_split = nk::SplitView::create(nk::Orientation::Horizontal);
+    center_split->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    center_split->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    center_split->set_start_child(build_center(ctx));
+    center_split->set_end_child(build_mixer(ctx));
+    center_split->set_position(0.689F);
+    center_split->set_min_start_size(360.0F);
+    center_split->set_min_end_size(kMixer);
+
+    auto workspace = nk::SplitView::create(nk::Orientation::Horizontal);
+    workspace->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    workspace->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    workspace->set_start_child(build_left_sidebar(ctx));
+    workspace->set_end_child(center_split);
+    workspace->set_position(0.206F);
+    workspace->set_min_start_size(kLeftSidebar);
+    workspace->set_min_end_size(680.0F);
+
+    auto root = Box::vertical(0.0F);
+    root->background(p.bg_window);
+    root->set_debug_name("gridphonic.main_window");
+    root->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    root->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    root->ensure_accessible().set_role(nk::AccessibleRole::Window);
+    root->ensure_accessible().set_name("Gridphonic main window");
+    root->append(build_titlebar(ctx));
+    root->append(build_toolbar(ctx));
+    root->append(build_project_strip(ctx));
+    root->append(workspace);
+    root->append(ctx->status_bar);
+    return root;
 }
 
-[[nodiscard]] std::shared_ptr<nk::Widget> inset(std::shared_ptr<nk::Widget> child,
-                                                nk::Insets padding)
+// --- Dialogs ----------------------------------------------------------------
+
+void open_export(const std::shared_ptr<UiContext>& ctx)
 {
-    return Inset::create(std::move(child), padding);
+    const auto& p = ctx->palette;
+    auto dialog = nk::Dialog::create("Render to WAV", "Offline render \xC2\xB7 gridphonic-render");
+    dialog->set_minimum_panel_width(440.0F);
+
+    auto body = Box::vertical(14.0F);
+    body->background(p.bg_surface);
+    body->set_padding(nk::Insets::uniform(18.0F));
+    body->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+
+    // Destination.
+    auto dest_group = Box::vertical(6.0F);
+    dest_group->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    dest_group->append(field_label(p, "Destination"));
+    auto dest_row = Box::horizontal(8.0F);
+    dest_row->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    auto path = StripWidget::create(p, 28.0F, p.bg_input);
+    path->pad(10.0F).left(
+        {"~/Music/demo.wav", mono(11.0F, nk::FontWeight::Regular), p.text_secondary});
+    path->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    dest_row->append(path);
+    dest_row->append(PushButton::create(p, "Browse\xE2\x80\xA6"));
+    dest_group->append(dest_row);
+    auto hint = StripWidget::create(p, 16.0F, nk::Color{0, 0, 0, 0});
+    hint->pad(0.0F).left(
+        {"\xE2\x9A\xA0 App-owned path entry \xE2\x80\x94 native save dialog not yet in toolkit",
+         sans(10.0F, nk::FontWeight::Regular), p.text_dim});
+    dest_group->append(hint);
+    body->append(dest_group);
+
+    // Format.
+    auto fmt_group = Box::vertical(6.0F);
+    fmt_group->append(field_label(p, "Format"));
+    auto fmt = nk::SegmentedControl::create();
+    fmt->set_segments({"Float 32", "Int 24", "Int 16"});
+    fmt->set_selected_index(0);
+    fmt->ensure_accessible().set_name("Sample format");
+    fmt_group->append(fmt);
+    body->append(fmt_group);
+
+    // Sample rate + range columns.
+    auto cols = Box::horizontal(14.0F);
+    cols->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    auto rate_col = Box::vertical(6.0F);
+    rate_col->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    rate_col->append(field_label(p, "Sample rate"));
+    auto rate = nk::ComboBox::create();
+    rate->set_items({"44.1 kHz", "48 kHz", "96 kHz"});
+    rate->set_selected_index(1);
+    rate->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    rate_col->append(rate);
+    cols->append(rate_col);
+    auto range_col = Box::vertical(6.0F);
+    range_col->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    range_col->append(field_label(p, "Range"));
+    auto range = nk::ComboBox::create();
+    range->set_items({"Whole song", "Selection", "Loop"});
+    range->set_selected_index(0);
+    range->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    range_col->append(range);
+    cols->append(range_col);
+    body->append(cols);
+
+    // TPDF dither.
+    auto dither_row = Box::horizontal(8.0F);
+    dither_row->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    auto dither_labels = Box::vertical(2.0F);
+    dither_labels->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    dither_labels->append(field_label(p, "TPDF dither"));
+    auto dsub = StripWidget::create(p, 14.0F, nk::Color{0, 0, 0, 0});
+    dsub->pad(0.0F).left(
+        {"Recommended for Int 16/24", sans(10.0F, nk::FontWeight::Regular), p.text_dim});
+    dither_labels->append(dsub);
+    dither_row->append(dither_labels);
+    auto dither = nk::Switch::create();
+    dither->set_active(false);
+    dither->ensure_accessible().set_name("TPDF dither");
+    dither_row->append(dither);
+    body->append(dither_row);
+
+    // Progress card.
+    auto card = Box::vertical(8.0F);
+    card->background(p.bg_input).border(p.border_hairline, 1.0F, 6.0F);
+    card->set_padding(nk::Insets::uniform(12.0F));
+    card->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    auto prog_label = StripWidget::create(p, 16.0F, nk::Color{0, 0, 0, 0});
+    prog_label->pad(0.0F).left({"Rendering\xE2\x80\xA6 \xC2\xB7 63% \xC2\xB7 04:12 / 06:38",
+                                mono(10.5F, nk::FontWeight::Regular), p.text_secondary});
+    card->append(prog_label);
+    auto card_prog = ProgressBarW::create(p, 8.0F);
+    card_prog->set_fraction(0.63F);
+    card_prog->ensure_accessible().set_name("Render progress");
+    card->append(card_prog);
+    body->append(card);
+
+    dialog->set_content(body);
+    dialog->add_button("Cancel", nk::DialogResponse::Cancel);
+    dialog->add_button("Export", nk::DialogResponse::Accept);
+    const std::shared_ptr<nk::Dialog>& keep = dialog;
+    (void)dialog->on_response().connect([ctx, keep](nk::DialogResponse r) {
+        log_action(*ctx->logger,
+                   r == nk::DialogResponse::Accept ? "export.accept" : "export.cancel");
+    });
+    dialog->present(*ctx->window);
 }
 
-void append_heading(std::shared_ptr<Box>& box, std::string text, std::string_view debug_name)
+void open_preferences(const std::shared_ptr<UiContext>& ctx)
 {
-    auto heading = label(std::move(text), debug_name);
-    heading->add_style_class("heading");
-    box->append(heading);
+    const auto& p = ctx->palette;
+    auto dialog = nk::Dialog::create("Preferences");
+    dialog->set_minimum_panel_width(600.0F);
+
+    auto body = Box::horizontal(0.0F);
+    body->background(p.bg_surface);
+    body->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+
+    // Left nav.
+    auto nav = Box::vertical(0.0F);
+    nav->background(p.bg_panel).fixed_width(150.0F);
+    nav->set_padding(nk::Insets::symmetric(8.0F, 0.0F));
+    auto nav_rows = std::make_shared<std::vector<std::shared_ptr<ListRow>>>();
+    const std::array<const char*, 4> nav_items{"Audio", "MIDI", "Appearance", "Editor"};
+    for (const char* item : nav_items) {
+        ListRow::Spec spec;
+        spec.primary = item;
+        spec.height = 28.0F;
+        auto row = ListRow::create(p, spec);
+        nav_rows->push_back(row);
+        nav->append(row);
+    }
+    (*nav_rows)[2]->set_selected(true);
+    wire_selection(nav_rows);
+    body->append(nav);
+
+    // Right panel (Appearance).
+    auto panel = Box::vertical(14.0F);
+    panel->set_padding(nk::Insets::uniform(18.0F));
+    panel->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+
+    auto scheme_group = Box::vertical(6.0F);
+    scheme_group->append(field_label(p, "Color scheme"));
+    auto scheme = nk::SegmentedControl::create();
+    scheme->set_segments({"Dark", "Light", "System"});
+    scheme->set_selected_index(p.dark ? 0 : 1);
+    scheme->ensure_accessible().set_name("Color scheme");
+    (void)scheme->on_selection_changed().connect([ctx](int index) {
+        if (index <= 1) {
+            ctx->set_scheme(index == 0);
+        }
+    });
+    scheme_group->append(scheme);
+    panel->append(scheme_group);
+
+    auto density_group = Box::vertical(6.0F);
+    density_group->append(field_label(p, "Density"));
+    auto density = nk::SegmentedControl::create();
+    density->set_segments({"Compact", "Standard", "Comfortable"});
+    density->set_selected_index(0);
+    density->ensure_accessible().set_name("Density");
+    density_group->append(density);
+    panel->append(density_group);
+
+    auto accent_group = Box::vertical(6.0F);
+    accent_group->append(field_label(p, "Accent"));
+    auto swatches = Box::horizontal(8.0F);
+    const std::array<nk::Color, 4> accents{p.accent, nk::Color::from_rgb(0x4a, 0xa8, 0xff),
+                                           nk::Color::from_rgb(0xe0, 0xa5, 0x4a),
+                                           nk::Color::from_rgb(0x4f, 0xd6, 0x7f)};
+    for (const auto& c : accents) {
+        auto well = nk::ColorWell::create(c);
+        well->ensure_accessible().set_name("Accent color");
+        swatches->append(well);
+    }
+    accent_group->append(swatches);
+    panel->append(accent_group);
+
+    auto motion_row = Box::horizontal(8.0F);
+    motion_row->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    motion_row->append(field_label(p, "Reduced motion"));
+    auto motion_spacer = Box::horizontal();
+    motion_spacer->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    motion_row->append(motion_spacer);
+    auto motion = nk::Switch::create();
+    motion->set_active(false);
+    motion->ensure_accessible().set_name("Reduced motion");
+    motion_row->append(motion);
+    panel->append(motion_row);
+
+    auto contrast_row = Box::horizontal(8.0F);
+    contrast_row->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    contrast_row->append(field_label(p, "High contrast"));
+    auto contrast_spacer = Box::horizontal();
+    contrast_spacer->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    contrast_row->append(contrast_spacer);
+    auto contrast = nk::Switch::create();
+    contrast->set_active(true);
+    contrast->ensure_accessible().set_name("High contrast");
+    contrast_row->append(contrast);
+    panel->append(contrast_row);
+
+    body->append(panel);
+    dialog->set_content(body);
+    dialog->add_button("Done", nk::DialogResponse::Accept);
+    const std::shared_ptr<nk::Dialog>& keep = dialog;
+    (void)dialog->on_response().connect([keep](nk::DialogResponse) {});
+    dialog->present(*ctx->window);
 }
 
-[[nodiscard]] bool has_argument(std::span<char*> arguments, std::string_view expected)
+// --- Runtime ----------------------------------------------------------------
+
+[[nodiscard]] bool has_argument(std::span<char*> args, std::string_view expected)
 {
-    for (char* argument : arguments) {
-        if (argument != nullptr && std::string_view{argument} == expected) {
+    for (char* arg : args) {
+        if (arg != nullptr && std::string_view{arg} == expected) {
             return true;
         }
     }
     return false;
 }
 
-[[nodiscard]] std::string_view argument_value(std::span<char*> arguments, std::string_view option)
+[[nodiscard]] std::string_view argument_value(std::span<char*> args, std::string_view option)
 {
-    for (std::size_t index = 0; index + 1 < arguments.size(); ++index) {
-        if (arguments[index] != nullptr && std::string_view{arguments[index]} == option &&
-            arguments[index + 1] != nullptr) {
-            return arguments[index + 1];
+    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] != nullptr && std::string_view{args[i]} == option && args[i + 1] != nullptr) {
+            return args[i + 1];
         }
     }
     return {};
-}
-
-void log_frontend_start(gridphonic::app::IApplicationLogger& logger, bool smoke)
-{
-    const std::array fields{
-        gridphonic::app::LogField{.key = "frontend", .value = "nodalkit"},
-        gridphonic::app::LogField{.key = "smoke", .value = smoke ? "true" : "false"},
-    };
-    logger.info("app.lifecycle", "frontend starting", fields);
-}
-
-[[nodiscard]] std::shared_ptr<nk::Toolbar> build_transport_bar(
-    gridphonic::app::AppController& controller, const std::shared_ptr<nk::Label>& project_label,
-    const std::shared_ptr<nk::Label>& transport_label,
-    const std::shared_ptr<nk::StatusBar>& status_bar, gridphonic::app::IApplicationLogger& logger)
-{
-    auto toolbar = nk::Toolbar::create();
-    toolbar->set_debug_name("gridphonic.transport_bar");
-    toolbar->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    toolbar->set_vertical_size_policy(nk::SizePolicy::Fixed);
-    toolbar->ensure_accessible().set_role(nk::AccessibleRole::Toolbar);
-
-    auto handle_action = [&controller, project_label, transport_label, status_bar,
-                          &logger](std::string_view action) {
-        const std::array fields{
-            gridphonic::app::LogField{.key = "action", .value = std::string{action}}};
-        logger.info("ui.action", "frontend action", fields);
-
-        if (action == "project.new") {
-            auto result = controller.new_project("Untitled");
-            if (result) {
-                project_label->set_text("Untitled.gridphonic");
-                project_label->ensure_accessible().set_name("Project Untitled.gridphonic");
-                status_bar->set_segment(0, "New project");
-            } else {
-                status_bar->set_segment(0, "Project error");
-            }
-            return;
-        }
-        if (action == "transport.play") {
-            auto result = controller.play_transport();
-            if (result) {
-                transport_label->set_text("Playing 001:00");
-                status_bar->set_segment(0, "Playing click");
-            } else {
-                status_bar->set_segment(0, "Playback unavailable");
-            }
-            return;
-        }
-        if (action == "transport.stop") {
-            controller.stop_transport();
-            transport_label->set_text("Stopped 001:00");
-            status_bar->set_segment(0, "Stopped");
-            return;
-        }
-        if (action == "render.wav") {
-            status_bar->set_segment(0, "Render queued");
-        }
-    };
-
-    auto new_project = button("New", "gridphonic.action.new_project");
-    auto open_project = button("Open", "gridphonic.action.open_project");
-    auto save_project = button("Save", "gridphonic.action.save_project");
-    auto play = button("Play", "gridphonic.transport.play");
-    auto stop = button("Stop", "gridphonic.transport.stop");
-    auto render = button("Render WAV", "gridphonic.action.render_wav");
-
-    auto loop = checkbox("Loop", "gridphonic.transport.loop", true);
-    auto tempo = nk::SpinButton::create();
-    tempo->set_debug_name("gridphonic.transport.tempo");
-    tempo->set_range(20.0, 300.0);
-    tempo->set_step(0.1);
-    tempo->set_precision(1);
-    tempo->set_value(120.0);
-    tempo->ensure_accessible().set_role(nk::AccessibleRole::SpinButton);
-    tempo->ensure_accessible().set_name("Tempo BPM");
-
-    (void)new_project->on_clicked().connect([handle_action] { handle_action("project.new"); });
-    (void)open_project->on_clicked().connect([handle_action] { handle_action("project.open"); });
-    (void)save_project->on_clicked().connect([handle_action] { handle_action("project.save"); });
-    (void)play->on_clicked().connect([handle_action] { handle_action("transport.play"); });
-    (void)stop->on_clicked().connect([handle_action] { handle_action("transport.stop"); });
-    (void)render->on_clicked().connect([handle_action] { handle_action("render.wav"); });
-
-    toolbar->add_item(new_project);
-    toolbar->add_item(open_project);
-    toolbar->add_item(save_project);
-    toolbar->add_item(separator(nk::Orientation::Vertical));
-    toolbar->add_item(play);
-    toolbar->add_item(stop);
-    toolbar->add_item(loop);
-    toolbar->add_item(separator(nk::Orientation::Vertical));
-    toolbar->add_item(label("BPM", "gridphonic.transport.tempo_label"));
-    toolbar->add_item(tempo);
-    toolbar->add_item(separator(nk::Orientation::Vertical));
-    toolbar->add_item(render);
-
-    return toolbar;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget>
-build_project_strip(const gridphonic::app::AppController& controller,
-                    std::shared_ptr<nk::Label>& project_label,
-                    std::shared_ptr<nk::Label>& transport_label)
-{
-    auto strip = Box::horizontal(12.0F);
-    strip->set_debug_name("gridphonic.project_strip");
-    strip->set_padding(nk::Insets::symmetric(6.0F, 8.0F));
-    strip->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    strip->set_vertical_size_policy(nk::SizePolicy::Fixed);
-
-    project_label =
-        label(controller.project().metadata().title + ".gridphonic", "gridphonic.project.name");
-    transport_label =
-        label("Stopped 001:00", "gridphonic.transport.position", nk::AccessibleRole::Status);
-
-    strip->append(label("Gridphonic", "gridphonic.product"));
-    strip->append(separator(nk::Orientation::Vertical));
-    strip->append(project_label);
-    strip->append(label("Pattern 00", "gridphonic.current_pattern"));
-    strip->append(label("4/4", "gridphonic.time_signature"));
-    strip->append(label("48 kHz", "gridphonic.sample_rate"));
-    strip->append(transport_label);
-    auto padded = inset(strip, nk::Insets::symmetric(0.0F, 8.0F));
-    padded->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    padded->set_vertical_size_policy(nk::SizePolicy::Fixed);
-    return padded;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget> build_order_list()
-{
-    auto pane = Box::vertical(6.0F);
-    pane->set_debug_name("gridphonic.order_list");
-    pane->set_padding(nk::Insets::uniform(8.0F));
-    pane->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    pane->set_vertical_size_policy(nk::SizePolicy::Preferred);
-    append_heading(pane, "Order", "gridphonic.order.heading");
-
-    const std::array rows{"00  Pattern 00", "01  Pattern 01", "02  Pattern 00", "03  Pattern 02"};
-    for (std::string_view row : rows) {
-        auto item = label(std::string{row}, "gridphonic.order.row", nk::AccessibleRole::ListItem);
-        item->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-        pane->append(item);
-    }
-    auto padded = inset(pane, nk::Insets::symmetric(8.0F, 10.0F));
-    padded->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    padded->set_vertical_size_policy(nk::SizePolicy::Preferred);
-    return padded;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget> build_instrument_browser()
-{
-    auto pane = Box::vertical(6.0F);
-    pane->set_debug_name("gridphonic.instrument_browser");
-    pane->set_padding(nk::Insets::uniform(8.0F));
-    pane->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    append_heading(pane, "Instruments", "gridphonic.instruments.heading");
-
-    const std::array instruments{"01  Init Sampler", "02  Basic Synth", "03  Kick",
-                                 "04  Closed Hat"};
-    for (std::string_view instrument : instruments) {
-        pane->append(label(std::string{instrument}, "gridphonic.instrument.item",
-                           nk::AccessibleRole::ListItem));
-    }
-
-    pane->append(separator(nk::Orientation::Horizontal));
-    pane->append(button("Add", "gridphonic.instrument.add"));
-    pane->append(button("Assign", "gridphonic.instrument.assign"));
-    auto padded = inset(pane, nk::Insets::symmetric(8.0F, 10.0F));
-    padded->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    padded->set_vertical_size_policy(nk::SizePolicy::Preferred);
-    return padded;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget> build_tracker_editor()
-{
-    auto tracker = TrackerGrid::create();
-    auto padded = inset(tracker, nk::Insets::symmetric(10.0F, 12.0F));
-    padded->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    padded->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    return padded;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget> build_piano_roll()
-{
-    auto roll = Box::vertical(5.0F);
-    roll->set_debug_name("gridphonic.piano_roll");
-    roll->set_padding(nk::Insets::uniform(8.0F));
-    roll->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    roll->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    roll->ensure_accessible().set_role(nk::AccessibleRole::Grid);
-    roll->ensure_accessible().set_name("Piano roll editor");
-
-    roll->append(
-        label("Bar 1        Bar 2        Bar 3        Bar 4", "gridphonic.piano.timeline"));
-    roll->append(label("C5 |          [====]                  [==]", "gridphonic.piano.row.c5"));
-    roll->append(label("G4 | [====]             [====]", "gridphonic.piano.row.g4"));
-    roll->append(label("E4 |       [==]               [====]", "gridphonic.piano.row.e4"));
-    roll->append(label("C4 | [========]     [========]", "gridphonic.piano.row.c4"));
-    roll->append(label("Vel| 80     76       70       82", "gridphonic.piano.velocity"));
-    auto padded = inset(roll, nk::Insets::symmetric(10.0F, 12.0F));
-    padded->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    padded->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    return padded;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget> build_editor_area()
-{
-    auto stack = Box::vertical(6.0F);
-    stack->set_debug_name("gridphonic.editor_area");
-    stack->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    stack->set_vertical_size_policy(nk::SizePolicy::Expanding);
-
-    auto tabs = nk::TabBar::create();
-    tabs->set_debug_name("gridphonic.editor_tabs");
-    tabs->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    tabs->set_vertical_size_policy(nk::SizePolicy::Fixed);
-    tabs->append_tab("Tracker");
-    tabs->append_tab("Piano Roll");
-    tabs->append_tab("Automation");
-    tabs->set_selected_index(0);
-    tabs->ensure_accessible().set_role(nk::AccessibleRole::TabList);
-
-    auto editor_body = Box::vertical(6.0F);
-    editor_body->set_debug_name("gridphonic.editor_body");
-    editor_body->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    editor_body->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    auto tracker = build_tracker_editor();
-    auto piano_roll = build_piano_roll();
-    piano_roll->set_visible(false);
-    auto automation =
-        inset(label("Volume  | -3.0 dB ---- -1.5 dB ---- 0.0 dB", "gridphonic.automation_preview"),
-              nk::Insets::symmetric(10.0F, 12.0F));
-    automation->set_visible(false);
-
-    (void)tabs->on_selection_changed().connect([tracker, piano_roll, automation](int index) {
-        tracker->set_visible(index == 0);
-        piano_roll->set_visible(index == 1);
-        automation->set_visible(index == 2);
-    });
-
-    editor_body->append(tracker);
-    editor_body->append(piano_roll);
-    editor_body->append(automation);
-    stack->append(tabs);
-    stack->append(editor_body);
-    return stack;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget> build_mixer()
-{
-    auto mixer = Box::vertical(8.0F);
-    mixer->set_debug_name("gridphonic.mixer");
-    mixer->set_padding(nk::Insets::uniform(8.0F));
-    mixer->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    mixer->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    append_heading(mixer, "Mixer", "gridphonic.mixer.heading");
-
-    const std::array tracks{"Track 1", "Track 2", "Track 3", "Master"};
-    for (std::string_view track : tracks) {
-        auto strip = Box::vertical(4.0F);
-        strip->set_debug_name("gridphonic.mixer.strip");
-        strip->append(label(std::string{track}, "gridphonic.mixer.track"));
-        auto gain = nk::Slider::create(nk::Orientation::Horizontal);
-        gain->set_range(-24.0, 6.0);
-        gain->set_value(track == std::string_view{"Master"} ? -3.0 : -6.0);
-        gain->set_step(0.5);
-        gain->set_debug_name("gridphonic.mixer.gain");
-        gain->ensure_accessible().set_role(nk::AccessibleRole::Slider);
-        gain->ensure_accessible().set_name(std::string{track} + " gain");
-        strip->append(gain);
-
-        auto toggles = Box::horizontal(4.0F);
-        toggles->append(checkbox("Mute", "gridphonic.mixer.mute", false));
-        toggles->append(checkbox("Solo", "gridphonic.mixer.solo", false));
-        strip->append(toggles);
-        mixer->append(strip);
-        mixer->append(separator(nk::Orientation::Horizontal));
-    }
-    auto padded = inset(mixer, nk::Insets::symmetric(8.0F, 10.0F));
-    padded->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    padded->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    return padded;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget> build_render_strip()
-{
-    auto strip = Box::horizontal(8.0F);
-    strip->set_debug_name("gridphonic.render_strip");
-    strip->set_padding(nk::Insets::symmetric(6.0F, 8.0F));
-    strip->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    strip->set_vertical_size_policy(nk::SizePolicy::Fixed);
-
-    auto progress = nk::ProgressBar::create();
-    progress->set_fraction(0.0F);
-    progress->set_debug_name("gridphonic.render_progress");
-    progress->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    progress->set_vertical_size_policy(nk::SizePolicy::Fixed);
-    progress->ensure_accessible().set_role(nk::AccessibleRole::ProgressBar);
-    progress->ensure_accessible().set_name("Render progress");
-
-    strip->append(label("Export", "gridphonic.render.label"));
-    strip->append(progress);
-    strip->append(label("Float WAV 32-bit", "gridphonic.render.format"));
-    strip->append(label("TPDF off", "gridphonic.render.dither"));
-    auto padded = inset(strip, nk::Insets::symmetric(4.0F, 8.0F));
-    padded->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    padded->set_vertical_size_policy(nk::SizePolicy::Fixed);
-    return padded;
-}
-
-[[nodiscard]] std::shared_ptr<nk::Widget>
-build_workstation(gridphonic::app::AppController& controller,
-                  gridphonic::app::IApplicationLogger& logger)
-{
-    auto status_bar = nk::StatusBar::create();
-    status_bar->set_debug_name("gridphonic.status_bar");
-    status_bar->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    status_bar->set_vertical_size_policy(nk::SizePolicy::Fixed);
-    status_bar->set_segments(
-        {"Ready", std::string{controller.playback_backend_name()}, "48 kHz", "0 xruns"});
-    status_bar->ensure_accessible().set_role(nk::AccessibleRole::Status);
-    status_bar->ensure_accessible().set_name("Application status");
-
-    std::shared_ptr<nk::Label> project_label;
-    std::shared_ptr<nk::Label> transport_label;
-    auto project_strip = build_project_strip(controller, project_label, transport_label);
-    auto toolbar =
-        build_transport_bar(controller, project_label, transport_label, status_bar, logger);
-
-    auto left_sidebar = Box::vertical(8.0F);
-    left_sidebar->set_debug_name("gridphonic.left_sidebar");
-    left_sidebar->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    left_sidebar->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    left_sidebar->append(build_order_list());
-    left_sidebar->append(separator(nk::Orientation::Horizontal));
-    left_sidebar->append(build_instrument_browser());
-
-    auto main_center = Box::vertical(8.0F);
-    main_center->set_debug_name("gridphonic.center");
-    main_center->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    main_center->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    auto editor_area = build_editor_area();
-    main_center->append(editor_area);
-    main_center->append(build_render_strip());
-
-    auto right_sidebar = build_mixer();
-
-    auto center_split = nk::SplitView::create(nk::Orientation::Horizontal);
-    center_split->set_debug_name("gridphonic.center_right_split");
-    center_split->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    center_split->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    center_split->set_start_child(main_center);
-    center_split->set_end_child(right_sidebar);
-    center_split->set_position(0.76F);
-    center_split->set_min_start_size(520.0F);
-    center_split->set_min_end_size(220.0F);
-
-    auto workspace = nk::SplitView::create(nk::Orientation::Horizontal);
-    workspace->set_debug_name("gridphonic.workspace_split");
-    workspace->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    workspace->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    workspace->set_start_child(left_sidebar);
-    workspace->set_end_child(center_split);
-    workspace->set_position(0.22F);
-    workspace->set_min_start_size(220.0F);
-    workspace->set_min_end_size(720.0F);
-
-    auto root = Box::vertical(0.0F);
-    root->set_debug_name("gridphonic.main_window");
-    root->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    root->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    root->ensure_accessible().set_role(nk::AccessibleRole::Window);
-    root->ensure_accessible().set_name("Gridphonic main window");
-    root->append(toolbar);
-    root->append(project_strip);
-    root->append(separator(nk::Orientation::Horizontal));
-    root->append(workspace);
-    root->append(status_bar);
-    return root;
 }
 
 int run_frontend(int argc, char** argv, gridphonic::app::AppController& controller,
@@ -952,35 +776,48 @@ int run_frontend(int argc, char** argv, gridphonic::app::AppController& controll
 {
     const auto arguments = std::span<char*>{argv, static_cast<std::size_t>(argc)};
     const bool smoke = has_argument(arguments, "--smoke");
+    const bool start_light = has_argument(arguments, "--light");
     const std::string_view screenshot_path = argument_value(arguments, "--screenshot");
-    log_frontend_start(logger, smoke);
+    {
+        const std::array fields{
+            gridphonic::app::LogField{.key = "frontend", .value = "nodalkit"},
+            gridphonic::app::LogField{.key = "smoke", .value = smoke ? "true" : "false"}};
+        logger.info("app.lifecycle", "frontend starting", fields);
+    }
 
     nk::Application application(argc, argv);
-    nk::Window window({
-        .title = "Gridphonic",
-        .width = 1280,
-        .height = 820,
-    });
+    nk::Window window({.title = "Gridphonic", .width = 1280, .height = 820});
+
+    auto ctx = std::make_shared<UiContext>();
+    ctx->palette = start_light ? make_light_palette() : make_dark_palette();
+    ctx->window = &window;
+    ctx->controller = &controller;
+    ctx->logger = &logger;
+    ctx->set_scheme = [ctx, &window](bool dark) {
+        ctx->palette = dark ? make_dark_palette() : make_light_palette();
+        nk::Theme::set_active(build_theme(ctx->palette));
+        window.set_child(build_workstation(ctx));
+    };
+
+    nk::Theme::set_active(build_theme(ctx->palette));
 
     auto close_connection =
         window.on_close_requested().connect([&application] { application.quit(0); });
     static_cast<void>(close_connection);
 
-    window.set_child(build_workstation(controller, logger));
+    window.set_child(build_workstation(ctx));
     window.present();
 
     if (!screenshot_path.empty()) {
         const auto result = window.inspector().save_debug_screenshot_ppm_file(screenshot_path);
         if (result) {
             const std::array fields{
-                gridphonic::app::LogField{.key = "path", .value = std::string{screenshot_path}},
-            };
+                gridphonic::app::LogField{.key = "path", .value = std::string{screenshot_path}}};
             logger.info("ui.diagnostics", "debug screenshot saved", fields);
         } else {
             const std::array fields{
                 gridphonic::app::LogField{.key = "path", .value = std::string{screenshot_path}},
-                gridphonic::app::LogField{.key = "error", .value = result.error()},
-            };
+                gridphonic::app::LogField{.key = "error", .value = result.error()}};
             logger.error("ui.diagnostics", "debug screenshot failed", fields);
         }
     }
