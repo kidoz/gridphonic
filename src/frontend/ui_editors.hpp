@@ -4,6 +4,7 @@
 /// @brief Dense custom editor surfaces drawn via SnapshotContext: the tracker
 /// pattern grid, the piano-roll MIDI editor, and mixer channel strips.
 
+#include "app/application.hpp"
 #include "ui_widgets.hpp"
 
 #include <array>
@@ -24,376 +25,327 @@ namespace gridphonic::frontend {
     return mix(p.meter_mid, p.state_clip, (t - 0.76F) / 0.24F);
 }
 
-/// Tracker pattern editor — 4 channels x 16 rows of `note inst vel fx` cells.
+/// Project-backed tracker. Rendering and cursor state stay on the UI thread.
 class TrackerGrid final : public CanvasBase
 {
   public:
-    enum class CellKind : std::uint8_t
+    [[nodiscard]] static std::shared_ptr<TrackerGrid> create(Palette palette,
+                                                             app::AppController& controller)
     {
-        Empty,
-        Note,
-        NoteOff,
-    };
-    struct Cell
-    {
-        CellKind kind = CellKind::Empty;
-        const char* note = "";
-        const char* inst = "";
-        const char* vel = "";
-        const char* fx = "";
-    };
-    using Row = std::array<Cell, 4>;
-
-    [[nodiscard]] static std::shared_ptr<TrackerGrid> create(Palette palette)
-    {
-        auto widget = std::shared_ptr<TrackerGrid>(new TrackerGrid(palette));
+        auto widget = std::shared_ptr<TrackerGrid>(new TrackerGrid(palette, controller));
         widget->set_debug_name("gridphonic.tracker_grid");
         widget->set_focusable(true);
         widget->set_horizontal_size_policy(nk::SizePolicy::Expanding);
         widget->set_vertical_size_policy(nk::SizePolicy::Expanding);
-        auto& a = widget->ensure_accessible();
-        a.set_role(nk::AccessibleRole::Grid);
-        a.set_name("Tracker pattern editor");
-        widget->update_description();
+        widget->ensure_accessible().set_role(nk::AccessibleRole::Grid);
+        widget->ensure_accessible().set_name("Tracker pattern editor");
         return widget;
     }
-
     nk::Signal<std::string>& on_selection_changed()
     {
         return selection_changed_;
     }
-
-    /// Emit the current selection description (also drives the status bar).
+    nk::Signal<>& on_edited()
+    {
+        return edited_;
+    }
+    void set_editing_enabled(bool enabled)
+    {
+        editing_enabled_ = enabled;
+    }
+    void set_pattern(core::EntityId id)
+    {
+        if (id != pattern_id_) {
+            selected_row_ = 0;
+            selected_channel_ = 0;
+            first_row_ = 0;
+            first_channel_ = 0;
+        }
+        pattern_id_ = id;
+        announce_selection();
+        queue_redraw();
+    }
     void announce_selection()
     {
-        selection_changed_.emit(selection_text());
+        const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        std::string text = "No pattern. Use + Pattern to begin.";
+        if (pattern) {
+            selected_row_ =
+                std::min(selected_row_, static_cast<std::size_t>(pattern->data.rows() - 1));
+            selected_channel_ =
+                std::min(selected_channel_, static_cast<std::size_t>(pattern->data.channels() - 1));
+            text = pattern->name + " Row " + hex(selected_row_) + " CH" +
+                   std::to_string(selected_channel_ + 1) + " " +
+                   note_text(pattern->data.cell(static_cast<std::uint16_t>(selected_row_),
+                                                static_cast<std::uint16_t>(selected_channel_)));
+        }
+        ensure_accessible().set_description(text);
+        selection_changed_.emit(text);
     }
-
     [[nodiscard]] nk::SizeRequest measure(const nk::Constraints& constraints) const override
     {
-        const float natural_h = header_h_ + (row_h_ * rows_f_) + 26.0F;
-        const auto n = constraints.constrain({820.0F, natural_h});
-        return {520.0F, std::min(natural_h, n.height), n.width, n.height};
+        const auto size = constraints.constrain({820.0F, 370.0F});
+        return {360.0F, 120.0F, size.width, size.height};
     }
-
     bool handle_mouse_event(const nk::MouseEvent& event) override
     {
-        if (event.button != 1 || event.type != nk::MouseEvent::Type::Press ||
+        const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        if (!pattern || event.button != 1 || event.type != nk::MouseEvent::Type::Press ||
             !allocation().contains({event.x, event.y})) {
             return false;
         }
         grab_focus();
-        const float ly = event.y - allocation().y;
-        const float lx = event.x - allocation().x;
-        if (ly < header_h_) {
+        const float y = event.y - allocation().y - header_height_;
+        const float x = event.x - allocation().x - gutter_width_;
+        if (y < 0 || x < 0) {
             return true;
         }
-        const auto row = static_cast<std::size_t>(
-            std::clamp(std::floor((ly - header_h_) / row_h_), 0.0F, rows_f_ - 1.0F));
-        const float cw = channel_width();
-        std::size_t channel = selected_channel_;
-        for (std::size_t i = 0; i < channel_count_; ++i) {
-            const float start = gutter_w_ + (cw * static_cast<float>(i));
-            if (lx >= start && lx < start + cw) {
-                channel = i;
-                break;
-            }
-        }
-        set_selection(row, channel);
+        selected_row_ = std::min(first_row_ + static_cast<std::size_t>(y / row_height_),
+                                 static_cast<std::size_t>(pattern->data.rows() - 1));
+        selected_channel_ = std::min(first_channel_ + static_cast<std::size_t>(x / channel_width()),
+                                     static_cast<std::size_t>(pattern->data.channels() - 1));
+        announce_selection();
+        queue_redraw();
         return true;
     }
-
     bool handle_key_event(const nk::KeyEvent& event) override
     {
-        if (event.type != nk::KeyEvent::Type::Press) {
+        if (event.type != nk::KeyEvent::Type::Press ||
+            (event.modifiers & (nk::Modifiers::Ctrl | nk::Modifiers::Super | nk::Modifiers::Alt)) !=
+                nk::Modifiers::None) {
+            return false;
+        }
+        const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        if (!pattern) {
             return false;
         }
         switch (event.key) {
         case nk::KeyCode::Left:
-            set_selection(selected_row_, selected_channel_ == 0 ? 0 : selected_channel_ - 1);
-            return true;
+            if (selected_channel_ > 0) {
+                --selected_channel_;
+            }
+            break;
         case nk::KeyCode::Right:
-            set_selection(selected_row_, std::min(selected_channel_ + 1, channel_count_ - 1));
-            return true;
+            selected_channel_ = std::min(selected_channel_ + 1,
+                                         static_cast<std::size_t>(pattern->data.channels() - 1));
+            break;
         case nk::KeyCode::Up:
-            set_selection(selected_row_ == 0 ? 0 : selected_row_ - 1, selected_channel_);
-            return true;
+            if (selected_row_ > 0) {
+                --selected_row_;
+            }
+            break;
         case nk::KeyCode::Down:
-            set_selection(std::min(selected_row_ + 1, row_count_ - 1), selected_channel_);
-            return true;
+            selected_row_ =
+                std::min(selected_row_ + 1, static_cast<std::size_t>(pattern->data.rows() - 1));
+            break;
         case nk::KeyCode::PageUp:
-            set_selection(selected_row_ > 4 ? selected_row_ - 4 : 0, selected_channel_);
-            return true;
+            selected_row_ = selected_row_ > 8 ? selected_row_ - 8 : 0;
+            break;
         case nk::KeyCode::PageDown:
-            set_selection(std::min(selected_row_ + 4, row_count_ - 1), selected_channel_);
-            return true;
+            selected_row_ =
+                std::min(selected_row_ + 8, static_cast<std::size_t>(pattern->data.rows() - 1));
+            break;
         case nk::KeyCode::Home:
-            set_selection(0, selected_channel_);
-            return true;
+            selected_row_ = 0;
+            break;
         case nk::KeyCode::End:
-            set_selection(row_count_ - 1, selected_channel_);
-            return true;
+            selected_row_ = pattern->data.rows() - 1;
+            break;
         case nk::KeyCode::Return:
             edit_armed_ = !edit_armed_;
-            queue_redraw();
-            return true;
+            break;
         case nk::KeyCode::Escape:
             edit_armed_ = false;
-            queue_redraw();
-            return true;
+            break;
+        case nk::KeyCode::LeftBracket:
+            octave_ = std::max(0, octave_ - 1);
+            break;
+        case nk::KeyCode::RightBracket:
+            octave_ = std::min(8, octave_ + 1);
+            break;
         default:
-            return false;
+            return enter_note(event.key);
         }
+        keep_cursor_visible();
+        announce_selection();
+        queue_redraw();
+        return true;
     }
-
     void snapshot(nk::SnapshotContext& ctx) const override
     {
         const auto b = allocation();
         ctx.add_color_rect(b, palette_.bg_grid);
-        draw_rows(ctx, b);
-        draw_header(ctx, b);
-        draw_dividers(ctx, b);
-        draw_end_marker(ctx, b);
-        if (is_focused()) {
-            ctx.add_border(b, with_alpha(palette_.accent, 0.7F), 1.5F, 0.0F);
+        const auto font = mono(12.0F, nk::FontWeight::Regular);
+        const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        if (!pattern) {
+            draw_text_centered(ctx, b, "Use + Pattern to start composing", palette_.text_secondary,
+                               font);
+            return;
         }
+        const float width = channel_width();
+        const auto visible_channels =
+            std::min<std::size_t>(pattern->data.channels() - first_channel_, 4);
+        for (std::size_t column = 0; column < visible_channels; ++column) {
+            const auto channel = first_channel_ + column;
+            const auto track = controller_.project().find_track(pattern->channel_tracks[channel]);
+            const float x = b.x + gutter_width_ + static_cast<float>(column) * width;
+            draw_text_vcentered(ctx, {x + 8.0F, b.y}, header_height_, track ? track->name : "Track",
+                                palette_.text_secondary, font);
+            for (std::size_t row = first_row_;
+                 row < pattern->data.rows() && row - first_row_ < visible_rows(); ++row) {
+                const float y =
+                    b.y + header_height_ + static_cast<float>(row - first_row_) * row_height_;
+                if (column == 0) {
+                    if (row % 4 == 0) {
+                        ctx.add_color_rect({b.x, y, b.width, row_height_}, palette_.phrase_row());
+                    }
+                    draw_text_vcentered(ctx, {b.x + 5.0F, y}, row_height_, hex(row),
+                                        palette_.text_dim, font);
+                }
+                if (row == selected_row_ && channel == selected_channel_) {
+                    const nk::Rect cell{x + 2.0F, y + 1.0F, width - 4.0F, row_height_ - 2.0F};
+                    ctx.add_color_rect(cell, palette_.accent_cell());
+                    ctx.add_border(cell, edit_armed_ ? palette_.state_warn : palette_.accent, 1.0F,
+                                   2.0F);
+                }
+                const auto& cell = pattern->data.cell(static_cast<std::uint16_t>(row),
+                                                      static_cast<std::uint16_t>(channel));
+                const std::string text = note_text(cell) + "  " +
+                                         (cell.instrument ? hex(*cell.instrument) : "..") + " " +
+                                         (cell.volume ? hex(*cell.volume) : "..");
+                draw_text_vcentered(ctx, {x + 8.0F, y}, row_height_, text,
+                                    cell.note ? palette_.text_primary : palette_.text_dim, font);
+            }
+        }
+        draw_text_vcentered(ctx, {b.x + 8.0F, b.bottom() - 24.0F}, 24.0F,
+                            "Enter: " + std::string{edit_armed_ ? "editing" : "navigation"} +
+                                " | Z-M: notes | [ ] octave " + std::to_string(octave_) +
+                                " | 1: off  2: cut  Del: clear",
+                            palette_.text_tertiary, mono(10.0F, nk::FontWeight::Regular));
     }
 
   private:
-    explicit TrackerGrid(Palette palette) : palette_(palette)
+    TrackerGrid(Palette palette, app::AppController& controller)
+        : palette_(palette), controller_(controller)
     {
-        build_pattern();
     }
-
-    [[nodiscard]] float channel_width() const
-    {
-        return (allocation().width - gutter_w_) / static_cast<float>(channel_count_);
-    }
-
-    void set_selection(std::size_t row, std::size_t channel)
-    {
-        selected_row_ = std::min(row, row_count_ - 1);
-        selected_channel_ = std::min(channel, channel_count_ - 1);
-        edit_armed_ = false;
-        update_description();
-        selection_changed_.emit(selection_text());
-        queue_redraw();
-    }
-
-    [[nodiscard]] std::string selection_text() const
-    {
-        const auto& cell = rows_[selected_row_][selected_channel_];
-        std::string content;
-        if (cell.kind == CellKind::Note) {
-            content = std::string{cell.note} + " " + cell.inst + " " + cell.vel;
-            if (std::string_view{cell.fx}.size() > 0) {
-                content += std::string{" "} + cell.fx;
-            }
-        } else if (cell.kind == CellKind::NoteOff) {
-            content = "===";
-        } else {
-            content = "empty";
-        }
-        return "CH" + std::to_string(selected_channel_ + 1) + " \xC2\xB7 Row " +
-               hex2(selected_row_) + " \xC2\xB7 " + content;
-    }
-
-    void update_description()
-    {
-        ensure_accessible().set_description("Pattern 00, " + selection_text());
-    }
-
-    void draw_header(nk::SnapshotContext& ctx, nk::Rect b) const
-    {
-        ctx.add_color_rect({b.x, b.y, b.width, header_h_}, palette_.bg_grid);
-        const float cw = channel_width();
-        const auto num_font = mono(11.0F, nk::FontWeight::Regular);
-        const auto name_font = sans(11.0F, nk::FontWeight::SemiBold);
-        for (std::size_t ch = 0; ch < channel_count_; ++ch) {
-            const float x = b.x + gutter_w_ + (cw * static_cast<float>(ch));
-            const bool muted = ch == muted_channel_;
-            const float dim = muted ? 0.55F : 1.0F;
-            const auto num_col = with_alpha(palette_.text_dim, dim);
-            const auto name_col = with_alpha(palette_.text_secondary, dim);
-            draw_text_vcentered(ctx, {x + 10.0F, b.y}, header_h_, std::string{channel_numbers_[ch]},
-                                num_col, num_font);
-            draw_text_vcentered(ctx, {x + 30.0F, b.y}, header_h_, std::string{channel_names_[ch]},
-                                name_col, name_font);
-            if (muted) {
-                const nk::Rect chip{x + cw - 24.0F, b.y + ((header_h_ - 13.0F) * 0.5F), 15.0F,
-                                    13.0F};
-                ctx.add_border(chip, palette_.state_warn, 1.0F, 3.0F);
-                draw_text_centered(ctx, chip, "M", palette_.state_warn,
-                                   mono(8.5F, nk::FontWeight::SemiBold));
-            }
-        }
-        ctx.add_color_rect({b.x, b.y + header_h_ - 1.0F, b.width, 1.0F}, palette_.border_hairline);
-    }
-
-    void draw_rows(nk::SnapshotContext& ctx, nk::Rect b) const
-    {
-        const float cw = channel_width();
-        const auto num_font = mono(11.0F, nk::FontWeight::Regular);
-        for (std::size_t row = 0; row < row_count_; ++row) {
-            const float y = b.y + header_h_ + (row_h_ * static_cast<float>(row));
-            const bool playing = row == playhead_row_;
-            const bool phrase = row % 4 == 0;
-
-            if (playing) {
-                ctx.add_color_rect({b.x, y, b.width, row_h_}, palette_.accent_wash_grid());
-            } else if (phrase) {
-                ctx.add_color_rect({b.x, y, b.width, row_h_}, palette_.phrase_row());
-            }
-
-            auto num_col = palette_.text_dim;
-            if (playing) {
-                num_col = palette_.accent_hover;
-            } else if (phrase) {
-                num_col = mix(palette_.text_dim, palette_.text_secondary, 0.4F);
-            }
-            draw_text_vcentered(ctx, {b.x + 9.0F, y}, row_h_, hex2(row), num_col, num_font);
-
-            for (std::size_t ch = 0; ch < channel_count_; ++ch) {
-                draw_cell(ctx, b, row, ch, y, cw);
-            }
-        }
-    }
-
-    void draw_cell(nk::SnapshotContext& ctx, nk::Rect b, std::size_t row, std::size_t ch, float y,
-                   float cw) const
-    {
-        const float x = b.x + gutter_w_ + (cw * static_cast<float>(ch));
-        const bool muted = ch == muted_channel_;
-        const bool selected = row == selected_row_ && ch == selected_channel_;
-        const auto& cell = rows_[row][ch];
-
-        if (muted && row == 0) {
-            // column wash drawn once per column via row 0 pass over full height
-            ctx.add_color_rect({x, b.y + header_h_, cw, row_h_ * rows_f_},
-                               with_alpha(palette_.mute_wash(), 0.02F));
-        }
-        if (selected) {
-            const nk::Rect r{x + 3.0F, y + 2.0F, cw - 6.0F, row_h_ - 4.0F};
-            ctx.add_color_rect(r, edit_armed_ ? with_alpha(palette_.state_warn, 0.24F)
-                                              : palette_.accent_cell());
-            ctx.add_border(r, edit_armed_ ? palette_.state_warn : palette_.accent, 1.0F, 3.0F);
-        }
-
-        if (cell.kind == CellKind::NoteOff) {
-            const auto f = mono(12.0F, nk::FontWeight::Medium);
-            const float tw = text_width("===", f);
-            draw_text_vcentered(ctx, {x + ((cw - tw) * 0.5F), y}, row_h_, "===", palette_.note_off,
-                                f);
-            return;
-        }
-
-        const auto note_font = mono(12.0F, nk::FontWeight::Medium);
-        const auto meta_font = mono(12.0F, nk::FontWeight::Regular);
-        const bool empty = cell.kind == CellKind::Empty;
-        const std::string note = empty ? "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2" : cell.note;
-        const std::string inst = empty ? "\xE2\x80\xA2\xE2\x80\xA2" : cell.inst;
-        const std::string vel = empty ? "\xE2\x80\xA2\xE2\x80\xA2" : cell.vel;
-        const bool has_fx = std::string_view{cell.fx}.size() > 0;
-        const std::string fx = has_fx ? cell.fx : "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2";
-
-        nk::Color note_col = palette_.text_primary;
-        nk::Color meta_col = palette_.text_tertiary;
-        nk::Color fx_col = has_fx ? palette_.accent : palette_.text_faint;
-        if (empty) {
-            note_col = meta_col = fx_col = palette_.text_faint;
-        }
-        if (muted) {
-            const auto md = palette_.dark ? nk::Color::from_rgb(0x5a, 0x5a, 0x65)
-                                          : nk::Color::from_rgb(0x9a, 0x9a, 0xa6);
-            note_col = meta_col = fx_col = md;
-        }
-
-        const float gap = 7.0F;
-        const float total = text_width(note, note_font) + gap + text_width(inst, meta_font) + gap +
-                            text_width(vel, meta_font) + gap + text_width(fx, meta_font);
-        float cx = x + ((cw - total) * 0.5F);
-        draw_text_vcentered(ctx, {cx, y}, row_h_, note, note_col, note_font);
-        cx += text_width(note, note_font) + gap;
-        draw_text_vcentered(ctx, {cx, y}, row_h_, inst, meta_col, meta_font);
-        cx += text_width(inst, meta_font) + gap;
-        draw_text_vcentered(ctx, {cx, y}, row_h_, vel, meta_col, meta_font);
-        cx += text_width(vel, meta_font) + gap;
-        draw_text_vcentered(ctx, {cx, y}, row_h_, fx, fx_col, meta_font);
-    }
-
-    void draw_dividers(nk::SnapshotContext& ctx, nk::Rect b) const
-    {
-        const float h = header_h_ + (row_h_ * rows_f_);
-        ctx.add_color_rect({b.x + gutter_w_ - 1.0F, b.y, 1.0F, h}, palette_.border_hairline);
-        const float cw = channel_width();
-        for (std::size_t ch = 1; ch < channel_count_; ++ch) {
-            const float x = b.x + gutter_w_ + (cw * static_cast<float>(ch));
-            ctx.add_color_rect({x, b.y, 1.0F, h}, palette_.border_hairline);
-        }
-    }
-
-    void draw_end_marker(nk::SnapshotContext& ctx, nk::Rect b) const
-    {
-        const float y = b.y + header_h_ + (row_h_ * rows_f_) + 4.0F;
-        const auto f = mono(10.0F, nk::FontWeight::Regular);
-        const std::string text = "\xE2\x80\x94 end of pattern 00 \xE2\x80\x94";
-        draw_text_centered(ctx, {b.x, y, b.width, 18.0F}, text, palette_.text_faint, f);
-    }
-
-    void build_pattern()
-    {
-        auto N = [](const char* n, const char* i, const char* v, const char* fx = "") {
-            return Cell{CellKind::Note, n, i, v, fx};
-        };
-        const Cell E{};
-        const Cell X{CellKind::NoteOff};
-        rows_ = {{
-            Row{N("C-4", "01", "7F"), N("C-2", "04", "60"), N("C-4", "05", "50"), E},
-            Row{E, E, E, N("G-5", "06", "55")},
-            Row{N("E-4", "03", "6A"), E, E, E},
-            Row{N("C-4", "01", "7F"), E, E, N("E-5", "06", "50")},
-            Row{N("C-4", "01", "7F"), N("C-2", "04", "60"), N("E-4", "05", "50"), E},
-            Row{E, E, E, E},
-            Row{N("E-4", "03", "6A"), E, E, N("C-5", "06", "48", "A08")},
-            Row{N("C-4", "01", "7F"), N("G-2", "04", "5C"), E, E},
-            Row{N("C-4", "01", "7F"), N("C-2", "04", "60"), N("G-4", "05", "50"), E},
-            Row{E, E, E, N("D-5", "06", "52")},
-            Row{N("E-4", "03", "6A"), E, E, E},
-            Row{N("C-4", "01", "7F"), N("A#1", "04", "5A"), E, N("F-5", "06", "4E")},
-            Row{N("C-4", "01", "7F"), N("C-2", "04", "60"), N("A-4", "05", "4C"), E},
-            Row{E, E, E, E},
-            Row{N("E-4", "03", "6A"), N("G-2", "04", "5C"), E, N("G-5", "06", "55")},
-            Row{N("C-4", "01", "7F"), X, X, X},
-        }};
-    }
-
-    [[nodiscard]] static std::string hex2(std::size_t row)
+    [[nodiscard]] static std::string hex(std::size_t value)
     {
         constexpr std::string_view digits = "0123456789ABCDEF";
-        std::string text(2, '0');
-        text[0] = digits[(row >> 4U) & 0xFU];
-        text[1] = digits[row & 0xFU];
+        std::string text;
+        do {
+            text.insert(text.begin(), digits[value % 16]);
+            value /= 16;
+        } while (value != 0);
+        if (text.size() < 2) {
+            text.insert(text.begin(), '0');
+        }
         return text;
     }
-
-    static constexpr std::size_t row_count_ = 16;
-    static constexpr float rows_f_ = 16.0F;
-    static constexpr std::size_t channel_count_ = 4;
-    static constexpr std::size_t muted_channel_ = 2;
-    static constexpr std::size_t playhead_row_ = 4;
-    static constexpr float gutter_w_ = 34.0F;
-    static constexpr float header_h_ = 26.0F;
-    static constexpr float row_h_ = 19.0F;
-
-    static constexpr std::array<const char*, 4> channel_numbers_{"01", "02", "03", "04"};
-    static constexpr std::array<const char*, 4> channel_names_{"Drums", "Bass", "Chord", "Lead"};
-
+    [[nodiscard]] static std::string note_text(const core::PatternCell& cell)
+    {
+        if (cell.note_action == core::NoteAction::Off) {
+            return "OFF";
+        }
+        if (cell.note_action == core::NoteAction::Cut) {
+            return "CUT";
+        }
+        if (!cell.note) {
+            return "...";
+        }
+        constexpr std::array<std::string_view, 12> names{"C-", "C#", "D-", "D#", "E-", "F-",
+                                                         "F#", "G-", "G#", "A-", "A#", "B-"};
+        return std::string{names[*cell.note % 12]} +
+               std::to_string(static_cast<int>(*cell.note) / 12 - 1);
+    }
+    [[nodiscard]] float channel_width() const
+    {
+        const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        const auto count = pattern ? std::min<std::size_t>(pattern->data.channels(), 4) : 1;
+        return std::max(1.0F, (allocation().width - gutter_width_) / static_cast<float>(count));
+    }
+    [[nodiscard]] std::size_t visible_rows() const
+    {
+        return static_cast<std::size_t>(std::max(
+            1.0F, std::floor((allocation().height - header_height_ - 24.0F) / row_height_)));
+    }
+    void keep_cursor_visible()
+    {
+        if (selected_row_ < first_row_) {
+            first_row_ = selected_row_;
+        }
+        if (selected_row_ >= first_row_ + visible_rows()) {
+            first_row_ = selected_row_ - visible_rows() + 1;
+        }
+        if (selected_channel_ < first_channel_) {
+            first_channel_ = selected_channel_;
+        }
+        if (selected_channel_ >= first_channel_ + 4) {
+            first_channel_ = selected_channel_ - 3;
+        }
+    }
+    bool enter_note(nk::KeyCode key)
+    {
+        if (!edit_armed_ || !editing_enabled_) {
+            return false;
+        }
+        const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        if (!pattern) {
+            return false;
+        }
+        auto cell = pattern->data.cell(static_cast<std::uint16_t>(selected_row_),
+                                       static_cast<std::uint16_t>(selected_channel_));
+        constexpr std::array keys{nk::KeyCode::Z, nk::KeyCode::S, nk::KeyCode::X, nk::KeyCode::D,
+                                  nk::KeyCode::C, nk::KeyCode::V, nk::KeyCode::G, nk::KeyCode::B,
+                                  nk::KeyCode::H, nk::KeyCode::N, nk::KeyCode::J, nk::KeyCode::M};
+        const auto key_it = std::ranges::find(keys, key);
+        if (key_it != keys.end()) {
+            cell.note = static_cast<std::uint8_t>(static_cast<std::ptrdiff_t>(octave_ + 1) * 12 +
+                                                  std::distance(keys.begin(), key_it));
+            cell.note_action = core::NoteAction::None;
+        } else if (key == nk::KeyCode::Num1 || key == nk::KeyCode::Num2) {
+            cell.note.reset();
+            cell.note_action =
+                key == nk::KeyCode::Num1 ? core::NoteAction::Off : core::NoteAction::Cut;
+        } else if (key == nk::KeyCode::Delete || key == nk::KeyCode::Backspace) {
+            cell = {};
+        } else {
+            return false;
+        }
+        const auto result =
+            controller_.edit_cell(pattern_id_, static_cast<std::uint16_t>(selected_row_),
+                                  static_cast<std::uint16_t>(selected_channel_), cell);
+        if (!result) {
+            selection_changed_.emit(result.error());
+            return true;
+        }
+        // A command replaces the project; do not retain a pointer into its old storage.
+        const auto* updated = controller_.project().find_pattern(pattern_id_);
+        if (updated) {
+            selected_row_ =
+                std::min(selected_row_ + 1, static_cast<std::size_t>(updated->data.rows() - 1));
+        }
+        keep_cursor_visible();
+        edited_.emit();
+        announce_selection();
+        queue_redraw();
+        return true;
+    }
+    static constexpr float gutter_width_ = 34.0F;
+    static constexpr float header_height_ = 26.0F;
+    static constexpr float row_height_ = 19.0F;
     Palette palette_;
-    std::array<Row, 16> rows_{};
-    std::size_t selected_row_ = 6;
-    std::size_t selected_channel_ = 3;
+    app::AppController& controller_;
+    core::EntityId pattern_id_{};
+    std::size_t selected_row_{};
+    std::size_t selected_channel_{};
+    std::size_t first_row_{};
+    std::size_t first_channel_{};
+    int octave_ = 4;
     bool edit_armed_ = false;
+    bool editing_enabled_ = true;
     nk::Signal<std::string> selection_changed_;
+    nk::Signal<> edited_;
 };
 
 /// Piano-roll MIDI editor with a pinned key column and beat ruler.

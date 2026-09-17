@@ -21,9 +21,11 @@ Implemented foundations:
 
 - C++23/Meson project split into `core`, `midi`, `tracker`, `dsp`, `audio`, `io`, `app`,
   `frontend`, and `platform` boundaries.
-- NodalKit desktop shell smoke path.
+- Project-backed tracker note editing, pattern creation/repetition/order changes, tempo editing,
+  bounded undo/redo and New/Open/Save/Save As with unsaved-change handling.
 - CtorWire composition proof and LogSpine-backed app logging.
-- FormatX strict JSON serialization for `.gridphonic` project files.
+- FormatX strict schema 2 serialization for tracks, tempo/time signatures, patterns and order,
+  with migration from schema 1.
 - SMF import/export, tracker sequencing, WAV float/PCM24 export, deterministic scheduler, and
   offline render proof tests.
 - Snapshot-backed CoreAudio metronome proof on macOS, reached from the NodalKit Play/Stop controls
@@ -35,7 +37,7 @@ Not complete yet:
 - Full tracker and piano-roll editing workflows.
 - Production tracker/MIDI real-time playback, callback allocation instrumentation, and backend
   configuration.
-- Full `.gridphonic` musical schema and migrations.
+- Instrument/assets, MIDI clips and remaining musical project schema.
 - Synth/sampler/resampler/true-peak implementation and measurements.
 - TSan verification.
 
@@ -76,6 +78,22 @@ Render a WAV proof file:
 just render render.wav
 ```
 
+## First Tracker Editing Workflow
+
+Click **+ Pattern**, focus the grid and press **Enter** to arm note entry. The keys
+`Z S X D C V G B H N J M` enter a chromatic octave; `[` / `]` change octave. Use `1` for
+note-off, `2` for cut, and Delete/Backspace to clear while entry is armed. Arrows and
+Home/End/Page Up/Page Down navigate. Escape disarms entry. Entries advance one row.
+
+**Repeat** shares the selected pattern; **Up/Down/Remove** edit its order occurrences.
+Undo/Redo restores edits. Use Ctrl/Cmd+S (or Save As) and enter a full `.gridphonic` path;
+Ctrl/Cmd+O opens it again. New/Open/window close prompt for unsaved changes. File operations
+run in the background and temporarily block musical edits. The current history retains
+16 states. Instrument/effect-column editing and piano-roll editing are not implemented yet.
+
+**Play is still a metronome proof; entered notes do not yet drive instruments.**
+`gridphonic-render` still produces a click example rather than rendering a saved song.
+
 ## Quality Gates
 
 ```sh
@@ -103,9 +121,9 @@ just test-asan
 ## Project Layout
 
 ```text
-src/core       Musical time, project model, tracks, undo history
+src/core       Musical time, project-owned patterns/order/tracks, bounded undo history
 src/midi       SMF import/export and MIDI event model
-src/tracker    Pattern cells, row operations, order sequencing
+src/tracker    Pattern type aliases and row-event extraction
 src/dsp        Gain, pan, dither, measurement helpers
 src/audio      Scheduler, playback snapshots, bounded queues, click playback, offline render proof
 src/io         .gridphonic JSON and WAV I/O

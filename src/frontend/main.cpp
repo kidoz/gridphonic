@@ -16,16 +16,21 @@
 #include <nk/platform/application.h>
 #include <nk/platform/window.h>
 #include <nk/platform/window_inspector.h>
+#include <nk/runtime/event_loop.h>
 #include <nk/style/theme.h>
 #include <nk/widgets/color_well.h>
 #include <nk/widgets/combo_box.h>
 #include <nk/widgets/dialog.h>
+#include <nk/widgets/scroll_area.h>
 #include <nk/widgets/segmented_control.h>
+#include <nk/widgets/spin_button.h>
 #include <nk/widgets/split_view.h>
 #include <nk/widgets/switch_widget.h>
+#include <nk/widgets/text_field.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -97,6 +102,16 @@ struct UiContext
     std::function<void(SchemeMode /*mode*/)> set_scheme;
     SchemeMode scheme_mode = SchemeMode::System;
     std::shared_ptr<StripWidget> status_bar;
+    std::shared_ptr<StripWidget> project_strip;
+    std::shared_ptr<TrackerGrid> tracker;
+    std::shared_ptr<Box> order_box;
+    std::shared_ptr<nk::SpinButton> tempo;
+    std::shared_ptr<PushButton> undo_button;
+    std::shared_ptr<PushButton> redo_button;
+    nk::EventLoop* event_loop = nullptr;
+    std::jthread file_worker;
+    bool busy = false;
+    std::size_t selected_order{};
 };
 
 // --- small helpers ----------------------------------------------------------
@@ -124,6 +139,341 @@ void log_action(gridphonic::app::IApplicationLogger& logger, std::string_view ac
 void open_preferences(const std::shared_ptr<UiContext>& ctx);
 void open_export(const std::shared_ptr<UiContext>& ctx);
 std::shared_ptr<nk::Widget> build_workstation(const std::shared_ptr<UiContext>& ctx);
+
+void refresh_project(const std::shared_ptr<UiContext>& ctx, bool rebuild_order);
+void project_command(const std::shared_ptr<UiContext>& ctx, std::string_view command);
+
+void show_project_error(const std::shared_ptr<UiContext>& ctx, const std::string& message)
+{
+    const std::array fields{gridphonic::app::LogField{.key = "error", .value = message}};
+    ctx->logger->error("project.ui", "project operation failed", fields);
+    auto dialog = nk::Dialog::create("Project operation failed", message);
+    dialog->add_button("Close", nk::DialogResponse::Close);
+    dialog->present(*ctx->window);
+}
+
+void refresh_project(const std::shared_ptr<UiContext>& ctx, bool rebuild_order)
+{
+    const auto& project = ctx->controller->project();
+    const auto& order = project.order();
+    if (ctx->selected_order >= order.size()) {
+        ctx->selected_order = order.empty() ? 0 : order.size() - 1;
+    }
+    if (ctx->tracker) {
+        ctx->tracker->set_pattern(order.empty() ? gridphonic::core::EntityId{}
+                                                : order[ctx->selected_order]);
+        ctx->tracker->set_editing_enabled(!ctx->busy);
+    }
+    const std::string title = project.metadata().title + (ctx->controller->dirty() ? " *" : "");
+    ctx->window->set_title(title + " — Gridphonic");
+    if (ctx->project_strip) {
+        ctx->project_strip->set_left(
+            {{title, mono(11.0F, nk::FontWeight::SemiBold), ctx->palette.text_primary},
+             {ctx->controller->project_path().empty()
+                  ? "Not saved"
+                  : ctx->controller->project_path().filename().string(),
+              mono(11.0F, nk::FontWeight::Regular), ctx->palette.text_tertiary}});
+        ctx->project_strip->set_right(
+            {{ctx->busy ? "File operation in progress…"
+                        : "Pattern editing · Playback: metronome only",
+              mono(10.0F, nk::FontWeight::Regular), ctx->palette.text_dim}});
+    }
+    if (ctx->undo_button) {
+        ctx->undo_button->set_sensitive(!ctx->busy && ctx->controller->can_undo());
+    }
+    if (ctx->redo_button) {
+        ctx->redo_button->set_sensitive(!ctx->busy && ctx->controller->can_redo());
+    }
+    if (ctx->tempo) {
+        ctx->tempo->set_sensitive(!ctx->busy);
+        ctx->tempo->set_value(project.tempo_map().tempo_changes().front().bpm.value);
+    }
+    if (!rebuild_order || !ctx->order_box) {
+        return;
+    }
+    ctx->order_box->clear();
+    const std::weak_ptr<UiContext> weak = ctx;
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        const auto* pattern = project.find_pattern(order[index]);
+        ListRow::Spec spec;
+        spec.index = std::to_string(index);
+        spec.primary = pattern ? pattern->name : "Missing pattern";
+        spec.height = kOrderRow;
+        auto row = ListRow::create(ctx->palette, spec);
+        row->set_selected(index == ctx->selected_order);
+        (void)row->on_clicked().connect([weak, index] {
+            if (auto locked = weak.lock()) {
+                locked->event_loop->post([weak, index] {
+                    if (auto owner = weak.lock()) {
+                        owner->selected_order = index;
+                        refresh_project(owner, true);
+                        owner->tracker->grab_focus();
+                    }
+                });
+            }
+        });
+        ctx->order_box->append(row);
+    }
+}
+
+void run_project_file(const std::shared_ptr<UiContext>& ctx, const std::filesystem::path& path,
+                      bool save, std::function<void()> after = {})
+{
+    if (ctx->busy) {
+        return;
+    }
+    ctx->busy = true;
+    refresh_project(ctx, false);
+    auto snapshot = ctx->controller->project();
+    const auto revision = ctx->controller->revision();
+    const std::weak_ptr<UiContext> weak = ctx;
+    auto* loop = ctx->event_loop;
+    ctx->file_worker = std::jthread([weak, loop, path = std::filesystem::path{path}, save, revision,
+                                     snapshot = std::move(snapshot), after = std::move(after)] {
+        std::expected<gridphonic::core::Project, std::string> loaded{
+            std::unexpected{"not loading"}};
+        std::expected<void, std::string> written;
+        try {
+            if (save) {
+                written = gridphonic::app::write_project_file(path, snapshot);
+            } else {
+                loaded = gridphonic::app::read_project_file(path);
+            }
+        } catch (const std::exception& error) {
+            if (save) {
+                written = std::unexpected{std::string{error.what()}};
+            } else {
+                loaded = std::unexpected{std::string{error.what()}};
+            }
+        }
+        loop->post([weak, path = std::filesystem::path{path}, save, revision,
+                    loaded = std::move(loaded), written = std::move(written), after]() mutable {
+            auto locked = weak.lock();
+            if (!locked) {
+                return;
+            }
+            locked->busy = false;
+            std::expected<void, std::string> result;
+            if (save) {
+                result = written;
+                if (result) {
+                    locked->controller->accept_save(path, revision);
+                }
+            } else if (!loaded) {
+                result = std::unexpected{loaded.error()};
+            } else if (locked->controller->revision() != revision) {
+                result = std::unexpected{"project changed while opening file"};
+            } else {
+                result = locked->controller->adopt_project(std::move(*loaded), path);
+                locked->selected_order = 0;
+            }
+            refresh_project(locked, !save);
+            if (!result) {
+                show_project_error(locked, result.error());
+            } else {
+                locked->tracker->grab_focus();
+                if (after) {
+                    after();
+                }
+            }
+        });
+    });
+}
+
+void choose_project_path(const std::shared_ptr<UiContext>& ctx, bool save,
+                         std::function<void()> after = {})
+{
+    auto dialog = nk::Dialog::create(save ? "Save project as" : "Open project",
+                                     "Enter the full .gridphonic file path");
+    dialog->set_minimum_panel_width(520.0F);
+    auto field = nk::TextField::create(
+        ctx->controller->project_path().empty()
+            ? (std::filesystem::current_path() / "Untitled.gridphonic").string()
+            : ctx->controller->project_path().string());
+    field->ensure_accessible().set_name("Project file path");
+    dialog->set_content(field);
+    dialog->add_button("Cancel", nk::DialogResponse::Cancel);
+    dialog->add_button(save ? "Save" : "Open", nk::DialogResponse::Accept);
+    const std::weak_ptr<UiContext> weak = ctx;
+    (void)dialog->on_response().connect(
+        [weak, field, save, after = std::move(after)](nk::DialogResponse response) {
+            if (response != nk::DialogResponse::Accept) {
+                return;
+            }
+            const auto locked = weak.lock();
+            if (!locked) {
+                return;
+            }
+            const std::filesystem::path path{std::string{field->text()}};
+            if (path.empty()) {
+                show_project_error(locked, "Enter a project file path");
+                return;
+            }
+            std::error_code error;
+            if (save && std::filesystem::exists(path, error)) {
+                auto confirm = nk::Dialog::create("Replace project?", path.string());
+                confirm->add_button("Cancel", nk::DialogResponse::Cancel);
+                confirm->add_button("Replace", nk::DialogResponse::Accept);
+                (void)confirm->on_response().connect(
+                    [weak, path = std::filesystem::path{path}, after](nk::DialogResponse answer) {
+                        if (answer == nk::DialogResponse::Accept) {
+                            if (auto owner = weak.lock()) {
+                                run_project_file(owner, path, true, after);
+                            }
+                        }
+                    });
+                confirm->present(*locked->window);
+            } else {
+                run_project_file(locked, path, save, after);
+            }
+        });
+    dialog->present(*ctx->window);
+    field->grab_focus();
+    field->select_all();
+}
+
+void with_saved_project(const std::shared_ptr<UiContext>& ctx, std::function<void()> action)
+{
+    if (ctx->busy) {
+        return;
+    }
+    if (!ctx->controller->dirty()) {
+        action();
+        return;
+    }
+    auto dialog = nk::Dialog::create("Unsaved changes", "Save your project before continuing?");
+    dialog->add_button("Cancel", nk::DialogResponse::Cancel);
+    dialog->add_button("Discard", nk::DialogResponse::Custom);
+    dialog->add_button("Save", nk::DialogResponse::Accept);
+    const std::weak_ptr<UiContext> weak = ctx;
+    (void)dialog->on_response().connect(
+        [weak, action = std::move(action)](nk::DialogResponse response) {
+            if (auto locked = weak.lock()) {
+                if (response == nk::DialogResponse::Custom) {
+                    action();
+                } else if (response == nk::DialogResponse::Accept) {
+                    if (locked->controller->project_path().empty()) {
+                        choose_project_path(locked, true, action);
+                    } else {
+                        run_project_file(locked, locked->controller->project_path(), true, action);
+                    }
+                }
+            }
+        });
+    dialog->present(*ctx->window);
+}
+
+void project_command(const std::shared_ptr<UiContext>& ctx, std::string_view command)
+{
+    if (ctx->busy) {
+        return;
+    }
+    if (command == "new") {
+        with_saved_project(ctx, [ctx] {
+            auto result = ctx->controller->new_project("Untitled");
+            if (!result) {
+                show_project_error(ctx, result.error());
+            }
+            ctx->selected_order = 0;
+            refresh_project(ctx, true);
+        });
+    } else if (command == "open") {
+        with_saved_project(ctx, [ctx] { choose_project_path(ctx, false); });
+    } else if (command == "save_as" ||
+               (command == "save" && ctx->controller->project_path().empty())) {
+        choose_project_path(ctx, true);
+    } else if (command == "save") {
+        run_project_file(ctx, ctx->controller->project_path(), true);
+    } else if (command == "undo" || command == "redo") {
+        if (command == "undo") {
+            (void)ctx->controller->undo();
+        } else {
+            (void)ctx->controller->redo();
+        }
+        refresh_project(ctx, true);
+        ctx->tracker->grab_focus();
+    } else if (command == "pattern") {
+        auto result = ctx->controller->create_pattern(
+            "Pattern " + std::to_string(ctx->controller->project().patterns().size() + 1));
+        if (!result) {
+            show_project_error(ctx, result.error());
+            return;
+        }
+        ctx->selected_order = ctx->controller->project().order().size() - 1;
+        refresh_project(ctx, true);
+        ctx->tracker->grab_focus();
+    } else if (command == "repeat" || command == "remove" || command == "up" || command == "down") {
+        auto order = ctx->controller->project().order();
+        if (ctx->selected_order >= order.size()) {
+            return;
+        }
+        if (command == "repeat") {
+            order.insert(order.begin() + static_cast<std::ptrdiff_t>(ctx->selected_order),
+                         order[ctx->selected_order]);
+        } else if (command == "remove") {
+            order.erase(order.begin() + static_cast<std::ptrdiff_t>(ctx->selected_order));
+        } else if (command == "up" && ctx->selected_order > 0) {
+            std::swap(order[ctx->selected_order], order[ctx->selected_order - 1]);
+            --ctx->selected_order;
+        } else if (command == "down" && ctx->selected_order + 1 < order.size()) {
+            std::swap(order[ctx->selected_order], order[ctx->selected_order + 1]);
+            ++ctx->selected_order;
+        }
+        auto result = ctx->controller->set_order(std::move(order));
+        if (!result) {
+            show_project_error(ctx, result.error());
+        }
+        refresh_project(ctx, true);
+    }
+}
+
+class WorkstationRoot final : public Box
+{
+  public:
+    explicit WorkstationRoot(std::weak_ptr<UiContext> context) : context_(std::move(context))
+    {
+        auto layout = std::make_unique<nk::BoxLayout>(nk::Orientation::Vertical);
+        layout->set_spacing(0.0F);
+        set_layout_manager(std::move(layout));
+    }
+    bool handle_key_event(const nk::KeyEvent& event) override
+    {
+        if (event.type != nk::KeyEvent::Type::Press) {
+            return false;
+        }
+        auto ctx = context_.lock();
+        if (!ctx) {
+            return false;
+        }
+        const bool shift = (event.modifiers & nk::Modifiers::Shift) != nk::Modifiers::None;
+        if ((event.modifiers & (nk::Modifiers::Ctrl | nk::Modifiers::Super)) !=
+            nk::Modifiers::None) {
+            switch (event.key) {
+            case nk::KeyCode::N:
+                project_command(ctx, "new");
+                return true;
+            case nk::KeyCode::O:
+                project_command(ctx, "open");
+                return true;
+            case nk::KeyCode::S:
+                project_command(ctx, shift ? "save_as" : "save");
+                return true;
+            case nk::KeyCode::Z:
+                project_command(ctx, shift ? "redo" : "undo");
+                return true;
+            case nk::KeyCode::Y:
+                project_command(ctx, "redo");
+                return true;
+            default:
+                return false;
+            }
+        }
+        return false;
+    }
+
+  private:
+    std::weak_ptr<UiContext> context_;
+};
 
 // --- Titlebar ---------------------------------------------------------------
 
@@ -167,12 +517,29 @@ std::shared_ptr<nk::Widget> build_workstation(const std::shared_ptr<UiContext>& 
     auto new_btn = PushButton::create(p, "New");
     auto open_btn = PushButton::create(p, "Open");
     auto save_btn = PushButton::create(p, "Save");
-    (void)new_btn->on_clicked().connect([ctx] { log_action(*ctx->logger, "project.new"); });
-    (void)open_btn->on_clicked().connect([ctx] { log_action(*ctx->logger, "project.open"); });
-    (void)save_btn->on_clicked().connect([ctx] { log_action(*ctx->logger, "project.save"); });
+    (void)new_btn->on_clicked().connect([ctx] { project_command(ctx, "new"); });
+    (void)open_btn->on_clicked().connect([ctx] { project_command(ctx, "open"); });
+    (void)save_btn->on_clicked().connect([ctx] { project_command(ctx, "save"); });
     add(new_btn);
     add(open_btn);
     add(save_btn);
+    for (const auto& [label, command] : std::array<std::pair<const char*, const char*>, 3>{
+             {{"Save As", "save_as"}, {"Undo", "undo"}, {"Redo", "redo"}}}) {
+        auto button = PushButton::create(p, label);
+        const std::weak_ptr<UiContext> weak_context = ctx;
+        (void)button->on_clicked().connect([weak_context, command] {
+            if (auto owner = weak_context.lock()) {
+                project_command(owner, command);
+            }
+        });
+        if (std::string_view{command} == "undo") {
+            ctx->undo_button = button;
+        }
+        if (std::string_view{command} == "redo") {
+            ctx->redo_button = button;
+        }
+        add(button);
+    }
     add(Hairline::create(nk::Orientation::Vertical, p.border_hairline));
 
     auto play = PushButton::create(p, "\xE2\x96\xB6", PushButton::Style::AccentOutline, true);
@@ -226,7 +593,22 @@ std::shared_ptr<nk::Widget> build_workstation(const std::shared_ptr<UiContext>& 
     bpm_label->pad(2.0F).left({"BPM", sans(10.5F, nk::FontWeight::SemiBold), p.text_tertiary});
     bpm_label->fixed_width(34.0F);
     add(bpm_label);
-    add(Stepper::create(p, 140.0, 20.0, 300.0, 1.0));
+    ctx->tempo = nk::SpinButton::create();
+    ctx->tempo->set_range(1.0, 1000.0);
+    ctx->tempo->set_precision(1);
+    ctx->tempo->set_value(ctx->controller->project().tempo_map().tempo_changes().front().bpm.value);
+    ctx->tempo->ensure_accessible().set_name("Tempo BPM");
+    const std::weak_ptr<UiContext> weak = ctx;
+    (void)ctx->tempo->on_value_changed().connect([weak](double value) {
+        if (auto locked = weak.lock(); locked && !locked->busy) {
+            auto result = locked->controller->set_tempo(gridphonic::core::TempoBpm{value});
+            if (!result) {
+                show_project_error(locked, result.error());
+            }
+            refresh_project(locked, false);
+        }
+    });
+    add(ctx->tempo);
 
     auto spacer = Box::horizontal();
     spacer->set_horizontal_size_policy(nk::SizePolicy::Expanding);
@@ -248,21 +630,7 @@ std::shared_ptr<nk::Widget> build_workstation(const std::shared_ptr<UiContext>& 
     const auto& p = ctx->palette;
     auto strip = StripWidget::create(p, kProjectStrip, p.bg_panel);
     strip->pad(12.0F).bottom_hairline(p.border_hairline);
-    const auto meta = mono(11.0F, nk::FontWeight::Regular);
-    const auto meta_b = mono(11.0F, nk::FontWeight::SemiBold);
-    strip->left(
-        {ctx->controller->project().metadata().title + ".gridphonic", meta_b, p.text_secondary});
-    strip->left(sep(p));
-    strip->left({"Pattern", meta, p.text_dim});
-    strip->left({"00", meta_b, p.accent});
-    strip->left(sep(p));
-    strip->left({"4/4", meta, p.text_tertiary});
-    strip->left(sep(p));
-    strip->left({"140 BPM", meta, p.text_tertiary});
-    strip->left(sep(p));
-    strip->left({"48 kHz", meta, p.text_tertiary});
-    strip->right({"Bar 002 \xC2\xB7 Row 04", meta, p.text_dim});
-    strip->right({"\xE2\x96\xB6 00:00:04.20", meta, p.text_secondary});
+    ctx->project_strip = strip;
     strip->ensure_accessible().set_role(nk::AccessibleRole::Status);
     strip->ensure_accessible().set_name("Project status");
     return strip;
@@ -291,40 +659,45 @@ void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>
     side->set_vertical_size_policy(nk::SizePolicy::Expanding);
     side->ensure_accessible().set_role(nk::AccessibleRole::None);
 
-    side->append(section_header(p, "SONG ORDER", "07"));
-    auto order = Box::vertical(0.0F);
-    order->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-    order->ensure_accessible().set_role(nk::AccessibleRole::List);
-    order->ensure_accessible().set_name("Song order");
-    auto order_rows = std::make_shared<std::vector<std::shared_ptr<ListRow>>>();
-    struct OrderEntry
-    {
-        const char* index;
-        const char* pat;
-        bool playing;
-    };
-    const std::array<OrderEntry, 7> order_data{{{"00", "Pattern 00", true},
-                                                {"01", "Pattern 01", false},
-                                                {"02", "Pattern 00", false},
-                                                {"03", "Pattern 02", false},
-                                                {"04", "Pattern 00", false},
-                                                {"05", "Pattern 03", false},
-                                                {"06", "Pattern 01", false}}};
-    for (const auto& e : order_data) {
-        ListRow::Spec spec;
-        spec.index = e.index;
-        spec.primary = e.pat;
-        spec.has_dot = true;
-        spec.dot_active = e.playing;
-        spec.mono_primary = true;
-        spec.height = kOrderRow;
-        auto row = ListRow::create(p, spec);
-        order_rows->push_back(row);
-        order->append(row);
+    side->append(section_header(p, "SONG ORDER", ""));
+    auto controls = Box::horizontal(4.0F);
+    for (const auto& [label, command] : std::array<std::pair<const char*, const char*>, 2>{
+             {{"+ Pattern", "pattern"}, {"Repeat", "repeat"}}}) {
+        auto button = PushButton::create(p, label);
+        const std::weak_ptr<UiContext> weak_context = ctx;
+        (void)button->on_clicked().connect([weak_context, command] {
+            if (auto owner = weak_context.lock()) {
+                project_command(owner, command);
+            }
+        });
+        controls->append(button);
     }
-    (*order_rows)[0]->set_selected(true);
-    wire_selection(order_rows);
-    side->append(order);
+    side->append(controls);
+    auto arrange = Box::horizontal(4.0F);
+    for (const auto& [label, command] : std::array<std::pair<const char*, const char*>, 3>{
+             {{"Up", "up"}, {"Down", "down"}, {"Remove", "remove"}}}) {
+        auto button = PushButton::create(p, label);
+        const std::weak_ptr<UiContext> weak_context = ctx;
+        (void)button->on_clicked().connect([weak_context, command] {
+            if (auto owner = weak_context.lock()) {
+                project_command(owner, command);
+            }
+        });
+        arrange->append(button);
+    }
+    side->append(arrange);
+    ctx->order_box = Box::vertical(0.0F);
+    ctx->order_box->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+    ctx->order_box->ensure_accessible().set_role(nk::AccessibleRole::List);
+    ctx->order_box->ensure_accessible().set_name("Song order");
+    auto order_scroll = nk::ScrollArea::create();
+    order_scroll->set_h_scroll_policy(nk::ScrollPolicy::Never);
+    order_scroll->set_content(ctx->order_box);
+    order_scroll->set_vertical_size_policy(nk::SizePolicy::Expanding);
+    auto order_frame = Box::vertical(0.0F);
+    order_frame->fixed_height(154.0F);
+    order_frame->append(order_scroll);
+    side->append(order_frame);
 
     side->append(Hairline::create(nk::Orientation::Horizontal, p.border_hairline));
     side->append(section_header(p, "INSTRUMENTS", "08"));
@@ -415,13 +788,13 @@ void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>
     tab_row->append(tabs);
     auto tab_status = StripWidget::create(p, kTabBar, nk::Color{0, 0, 0, 0});
     tab_status->pad(8.0F).lead_dot(p.accent);
-    tab_status->fixed_width(170.0F);
+    tab_status->fixed_width(220.0F);
     const auto sf = mono(10.5F, nk::FontWeight::Regular);
-    tab_status->left({"OCT 4", sf, p.text_dim});
+    tab_status->left({"Enter: edit", sf, p.text_dim});
     tab_status->left(sep(p));
     tab_status->left({"STEP 1", sf, p.text_dim});
     tab_status->left(sep(p));
-    tab_status->left({"REC", sf, p.accent});
+    tab_status->left({"Z-M", sf, p.accent});
     tab_row->append(tab_status);
     center->append(tab_row);
 
@@ -429,7 +802,14 @@ void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>
     auto body = Box::vertical(0.0F);
     body->set_horizontal_size_policy(nk::SizePolicy::Expanding);
     body->set_vertical_size_policy(nk::SizePolicy::Expanding);
-    auto tracker = TrackerGrid::create(p);
+    auto tracker = TrackerGrid::create(p, *ctx->controller);
+    ctx->tracker = tracker;
+    const std::weak_ptr<UiContext> weak = ctx;
+    (void)tracker->on_edited().connect([weak] {
+        if (auto locked = weak.lock()) {
+            refresh_project(locked, false);
+        }
+    });
     auto piano = build_piano_pane(p);
     piano->set_visible(false);
     auto automation = StripWidget::create(p, 40.0F, p.bg_grid);
@@ -559,7 +939,7 @@ void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>
     workspace->set_min_start_size(kLeftSidebar);
     workspace->set_min_end_size(680.0F);
 
-    auto root = Box::vertical(0.0F);
+    auto root = std::make_shared<WorkstationRoot>(ctx);
     root->background(p.bg_window);
     root->set_debug_name("gridphonic.main_window");
     root->set_horizontal_size_policy(nk::SizePolicy::Expanding);
@@ -571,6 +951,7 @@ void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>
     root->append(build_project_strip(ctx));
     root->append(workspace);
     root->append(ctx->status_bar);
+    refresh_project(ctx, true);
     return root;
 }
 
@@ -829,6 +1210,7 @@ int run_frontend(int argc, char** argv, gridphonic::app::AppController& controll
     ctx->palette = scheme_resolves_dark(application, ctx->scheme_mode) ? make_dark_palette()
                                                                        : make_light_palette();
     ctx->window = &window;
+    ctx->event_loop = &application.event_loop();
     ctx->controller = &controller;
     ctx->logger = &logger;
     ctx->set_scheme = [ctx, &window, &application](SchemeMode mode) {
@@ -859,8 +1241,8 @@ int run_frontend(int argc, char** argv, gridphonic::app::AppController& controll
         logger.info("ui.scheme", "color scheme selected", fields);
     }
 
-    auto close_connection =
-        window.on_close_requested().connect([&application] { application.quit(0); });
+    auto close_connection = window.on_close_requested().connect(
+        [ctx, &application] { with_saved_project(ctx, [&application] { application.quit(0); }); });
     static_cast<void>(close_connection);
 
     window.set_child(build_workstation(ctx));
@@ -885,6 +1267,11 @@ int run_frontend(int argc, char** argv, gridphonic::app::AppController& controll
     }
 
     const int exit_code = application.run();
+    if (ctx->file_worker.joinable()) {
+        ctx->file_worker.join();
+    }
+    controller.stop_transport();
+    ctx->set_scheme = {};
     logger.info("app.lifecycle", "frontend stopped", {});
     return exit_code;
 }

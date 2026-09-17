@@ -275,6 +275,15 @@ if get_option('build_tests')
         cpp_args: project_args,
     )
     test('gridphonic_tests', test_exe)
+    if get_option('build_app')
+        frontend_test_exe = executable(
+            'gridphonic_frontend_tests',
+            files('tests/frontend_tracker_tests.cpp'),
+            dependencies: [catch2_dep, gridphonic_app_dep, nodalkit_dep],
+            cpp_args: project_args,
+        )
+        test('gridphonic_frontend_tests', frontend_test_exe)
+    endif
 endif
 
 if get_option('enable_format')

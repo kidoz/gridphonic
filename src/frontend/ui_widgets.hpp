@@ -81,6 +81,11 @@ class Box : public nk::Widget
         append_child(std::move(child));
     }
 
+    void clear()
+    {
+        clear_children();
+    }
+
     Box& background(nk::Color color)
     {
         background_ = color;
