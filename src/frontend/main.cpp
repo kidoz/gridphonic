@@ -51,6 +51,41 @@ constexpr float kInstRow = 24.0F;
 constexpr float kLeftSidebar = 264.0F;
 constexpr float kMixer = 316.0F;
 
+/// Color-scheme selection mode — order matches the Appearance segmented
+/// control ("Dark | Light | System").
+enum class SchemeMode : std::uint8_t
+{
+    Dark,
+    Light,
+    System,
+};
+
+[[nodiscard]] const char* to_string(SchemeMode mode)
+{
+    switch (mode) {
+    case SchemeMode::Dark:
+        return "dark";
+    case SchemeMode::Light:
+        return "light";
+    case SchemeMode::System:
+        return "system";
+    }
+    return "system";
+}
+
+/// Resolve a scheme mode against current platform preferences ("System" follows
+/// the OS appearance; explicit modes win — Ableton-12-style OS awareness).
+[[nodiscard]] bool scheme_resolves_dark(const nk::Application& application, SchemeMode mode)
+{
+    if (mode == SchemeMode::Dark) {
+        return true;
+    }
+    if (mode == SchemeMode::Light) {
+        return false;
+    }
+    return application.system_preferences().color_scheme == nk::ColorScheme::Dark;
+}
+
 /// Shared UI wiring context. Held in a shared_ptr so dialog callbacks (theme
 /// switch) can rebuild the window contents safely.
 struct UiContext
@@ -59,7 +94,8 @@ struct UiContext
     nk::Window* window = nullptr;
     gridphonic::app::AppController* controller = nullptr;
     gridphonic::app::IApplicationLogger* logger = nullptr;
-    std::function<void(bool /*dark*/)> set_scheme;
+    std::function<void(SchemeMode /*mode*/)> set_scheme;
+    SchemeMode scheme_mode = SchemeMode::System;
     std::shared_ptr<StripWidget> status_bar;
 };
 
@@ -684,13 +720,10 @@ void open_preferences(const std::shared_ptr<UiContext>& ctx)
     scheme_group->append(field_label(p, "Color scheme"));
     auto scheme = nk::SegmentedControl::create();
     scheme->set_segments({"Dark", "Light", "System"});
-    scheme->set_selected_index(p.dark ? 0 : 1);
+    scheme->set_selected_index(static_cast<int>(ctx->scheme_mode));
     scheme->ensure_accessible().set_name("Color scheme");
-    (void)scheme->on_selection_changed().connect([ctx](int index) {
-        if (index <= 1) {
-            ctx->set_scheme(index == 0);
-        }
-    });
+    (void)scheme->on_selection_changed().connect(
+        [ctx](int index) { ctx->set_scheme(static_cast<SchemeMode>(index)); });
     scheme_group->append(scheme);
     panel->append(scheme_group);
 
@@ -776,7 +809,6 @@ int run_frontend(int argc, char** argv, gridphonic::app::AppController& controll
 {
     const auto arguments = std::span<char*>{argv, static_cast<std::size_t>(argc)};
     const bool smoke = has_argument(arguments, "--smoke");
-    const bool start_light = has_argument(arguments, "--light");
     const std::string_view screenshot_path = argument_value(arguments, "--screenshot");
     {
         const std::array fields{
@@ -789,17 +821,43 @@ int run_frontend(int argc, char** argv, gridphonic::app::AppController& controll
     nk::Window window({.title = "Gridphonic", .width = 1280, .height = 820});
 
     auto ctx = std::make_shared<UiContext>();
-    ctx->palette = start_light ? make_light_palette() : make_dark_palette();
+    // Scheme precedence: explicit --dark/--light flags, else follow the OS
+    // appearance and keep following it live (system-preferences observation).
+    ctx->scheme_mode = has_argument(arguments, "--dark")    ? SchemeMode::Dark
+                       : has_argument(arguments, "--light") ? SchemeMode::Light
+                                                            : SchemeMode::System;
+    ctx->palette = scheme_resolves_dark(application, ctx->scheme_mode) ? make_dark_palette()
+                                                                       : make_light_palette();
     ctx->window = &window;
     ctx->controller = &controller;
     ctx->logger = &logger;
-    ctx->set_scheme = [ctx, &window](bool dark) {
-        ctx->palette = dark ? make_dark_palette() : make_light_palette();
+    ctx->set_scheme = [ctx, &window, &application](SchemeMode mode) {
+        ctx->scheme_mode = mode;
+        ctx->palette =
+            scheme_resolves_dark(application, mode) ? make_dark_palette() : make_light_palette();
         nk::Theme::set_active(build_theme(ctx->palette));
         window.set_child(build_workstation(ctx));
     };
 
     nk::Theme::set_active(build_theme(ctx->palette));
+
+    // Re-resolve on OS appearance changes while in System mode; explicit
+    // Dark/Light selections stick until the user picks System again.
+    application.set_system_preferences_observation_enabled(true);
+    (void)application.on_system_preferences_changed().connect(
+        [ctx](const nk::SystemPreferences& /*prefs*/) {
+            if (ctx->scheme_mode == SchemeMode::System) {
+                ctx->set_scheme(SchemeMode::System);
+            }
+        });
+
+    {
+        const std::array fields{
+            gridphonic::app::LogField{.key = "mode", .value = to_string(ctx->scheme_mode)},
+            gridphonic::app::LogField{.key = "dark",
+                                      .value = ctx->palette.dark ? "true" : "false"}};
+        logger.info("ui.scheme", "color scheme selected", fields);
+    }
 
     auto close_connection =
         window.on_close_requested().connect([&application] { application.quit(0); });

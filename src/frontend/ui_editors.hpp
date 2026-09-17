@@ -507,9 +507,9 @@ class PianoRoll final : public CanvasBase
             const auto tcol = key.black ? palette_.text_dim : palette_.text_tertiary;
             const float tw = text_width(key.label, f);
             draw_text_vcentered(ctx, {b.x + key_col_ - 8.0F - tw, y}, row_h_, key.label, tcol, f);
-            ctx.add_color_rect({b.x, y, key_col_, 1.0F},
-                               palette_.dark ? nk::Color::from_rgb(0x06, 0x06, 0x08)
-                                             : nk::Color::from_rgb(0xd5, 0xd8, 0xdf));
+            ctx.add_color_rect({b.x, y, key_col_, 1.0F}, palette_.dark
+                                                             ? nk::Color::from_rgb(0x06, 0x06, 0x08)
+                                                             : palette_.border_hairline);
         }
         ctx.add_color_rect({b.x + key_col_ - 1.0F, b.y, 1.0F, b.height}, palette_.border_hairline);
     }
@@ -680,8 +680,8 @@ class MixerStrip final : public CanvasBase
                            palette_.text_secondary, mono(9.0F, nk::FontWeight::Regular));
 
         // Mute / Solo.
-        draw_toggle(ctx, l.mute, "M", cfg_.muted, palette_.state_warn);
-        draw_toggle(ctx, l.solo, "S", cfg_.soloed, palette_.accent);
+        draw_toggle(ctx, l.mute, "M", cfg_.muted, palette_.state_warn, palette_.state_warn_text);
+        draw_toggle(ctx, l.solo, "S", cfg_.soloed, palette_.accent, palette_.accent);
 
         if (is_focused()) {
             ctx.add_border(b, with_alpha(palette_.accent, 0.55F), 1.5F, 8.0F);
@@ -773,13 +773,16 @@ class MixerStrip final : public CanvasBase
                        1.0F, 3.0F);
     }
 
+    /// Active toggles wash/border in `accent` (indicator role) but draw the
+    /// glyph in `text_color` (text role — pass the `*_text` variant for state
+    /// colors per COLOR_TOKEN_SPEC.md §5).
     void draw_toggle(nk::SnapshotContext& ctx, nk::Rect r, const char* text, bool active,
-                     nk::Color accent) const
+                     nk::Color accent, nk::Color text_color) const
     {
         if (active) {
             ctx.add_rounded_rect(r, with_alpha(accent, 0.22F), 4.0F);
             ctx.add_border(r, accent, 1.0F, 4.0F);
-            draw_text_centered(ctx, r, text, accent, mono(10.0F, nk::FontWeight::SemiBold));
+            draw_text_centered(ctx, r, text, text_color, mono(10.0F, nk::FontWeight::SemiBold));
         } else {
             ctx.add_rounded_rect(r, palette_.bg_input, 4.0F);
             ctx.add_border(r, palette_.border_line, 1.0F, 4.0F);
