@@ -19,13 +19,13 @@ void append_ascii(std::vector<std::uint8_t>& out, std::string_view text)
 void append_u16_le(std::vector<std::uint8_t>& out, std::uint16_t value)
 {
     out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((static_cast<std::uint32_t>(value) >> 8U) & 0xFFU));
 }
 
 void append_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value)
 {
     out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((static_cast<std::uint32_t>(value) >> 8U) & 0xFFU));
     out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
     out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
 }
@@ -42,9 +42,10 @@ void append_pcm24(std::vector<std::uint8_t>& out, float value)
 {
     const float clipped = std::clamp(value, -1.0F, 1.0F);
     const auto integer = static_cast<std::int32_t>(std::lrint(clipped * 8388607.0F));
-    out.push_back(static_cast<std::uint8_t>(integer & 0xFF));
-    out.push_back(static_cast<std::uint8_t>((integer >> 8) & 0xFF));
-    out.push_back(static_cast<std::uint8_t>((integer >> 16) & 0xFF));
+    const auto bits = static_cast<std::uint32_t>(integer);
+    out.push_back(static_cast<std::uint8_t>(bits & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((bits >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((bits >> 16U) & 0xFFU));
 }
 
 } // namespace

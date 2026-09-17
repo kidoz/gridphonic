@@ -33,7 +33,7 @@ class Reader
         if (!high || !low) {
             return std::unexpected{"unexpected end of MIDI data"};
         }
-        return static_cast<std::uint16_t>((*high << 8U) | *low);
+        return static_cast<std::uint16_t>((static_cast<std::uint32_t>(*high) << 8U) | *low);
     }
 
     [[nodiscard]] std::expected<std::uint32_t, std::string> be32()
@@ -101,7 +101,7 @@ class Reader
 
 void append_be16(std::vector<std::uint8_t>& out, std::uint16_t value)
 {
-    out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((static_cast<std::uint32_t>(value) >> 8U) & 0xFFU));
     out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
 }
 
@@ -109,7 +109,7 @@ void append_be32(std::vector<std::uint8_t>& out, std::uint32_t value)
 {
     out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
     out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((static_cast<std::uint32_t>(value) >> 8U) & 0xFFU));
     out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
 }
 
@@ -130,10 +130,11 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
 
 [[nodiscard]] std::vector<std::uint8_t> tempo_payload(std::int32_t microseconds_per_quarter)
 {
+    const auto value = static_cast<std::uint32_t>(microseconds_per_quarter);
     return {
-        static_cast<std::uint8_t>((microseconds_per_quarter >> 16) & 0xFF),
-        static_cast<std::uint8_t>((microseconds_per_quarter >> 8) & 0xFF),
-        static_cast<std::uint8_t>(microseconds_per_quarter & 0xFF),
+        static_cast<std::uint8_t>((value >> 16U) & 0xFFU),
+        static_cast<std::uint8_t>((value >> 8U) & 0xFFU),
+        static_cast<std::uint8_t>(value & 0xFFU),
     };
 }
 
@@ -180,8 +181,10 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
         return true;
     case MidiEventKind::PitchBend:
         track_data.push_back(static_cast<std::uint8_t>(0xE0U | (event.channel & 0x0FU)));
-        track_data.push_back(static_cast<std::uint8_t>(event.value & 0x7F));
-        track_data.push_back(static_cast<std::uint8_t>((event.value >> 7) & 0x7F));
+        track_data.push_back(
+            static_cast<std::uint8_t>(static_cast<std::uint32_t>(event.value) & 0x7FU));
+        track_data.push_back(
+            static_cast<std::uint8_t>((static_cast<std::uint32_t>(event.value) >> 7U) & 0x7FU));
         return true;
     case MidiEventKind::Tempo: {
         const auto payload = tempo_payload(event.value);
@@ -259,8 +262,9 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
                             .payload = std::move(*payload)};
             if (*meta_type == 0x51U && event.payload.size() == 3) {
                 event.kind = MidiEventKind::Tempo;
-                event.value = (static_cast<std::int32_t>(event.payload[0]) << 16) |
-                              (static_cast<std::int32_t>(event.payload[1]) << 8) | event.payload[2];
+                event.value = static_cast<std::int32_t>(
+                    (static_cast<std::uint32_t>(event.payload[0]) << 16U) |
+                    (static_cast<std::uint32_t>(event.payload[1]) << 8U) | event.payload[2]);
             } else if (*meta_type == 0x58U && event.payload.size() >= 2) {
                 if (event.payload[1] > 7U) {
                     return std::unexpected{"MIDI time-signature denominator exponent is too large"};
@@ -332,7 +336,8 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
             break;
         case 0xE0U:
             event.kind = MidiEventKind::PitchBend;
-            event.value = (static_cast<std::int32_t>(data2_value) << 7) | *data1;
+            event.value =
+                static_cast<std::int32_t>((static_cast<std::uint32_t>(data2_value) << 7U) | *data1);
             break;
         default:
             return std::unexpected{"unsupported MIDI channel status"};
