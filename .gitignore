@@ -1,4 +1,5 @@
 # Meson build directories
+/.cache/
 /build*/
 /meson-logs/
 /meson-info/
