@@ -133,13 +133,16 @@ TEST_CASE("Project IDs are stable and undo redo invalidates redo on new edit")
     CHECK(renamed_track.value_or(gridphonic::core::Track{}).name == "Bass Bus");
 
     gridphonic::core::UndoHistory history;
-    history.apply("edit A");
-    history.apply("edit B");
-    const auto undo_result = history.undo();
-    REQUIRE(undo_result.has_value());
-    CHECK(undo_result.value_or(std::string{}) == "edit B");
+    auto next = project;
+    next.metadata().title = "Edit A";
+    history.apply(project, next, "edit A");
+    next.metadata().title = "Edit B";
+    history.apply(project, next, "edit B");
+    REQUIRE(history.undo(project));
+    CHECK(project.metadata().title == "Edit A");
     CHECK(history.redo_depth() == 1);
-    history.apply("edit C");
+    next.metadata().title = "Edit C";
+    history.apply(project, next, "edit C");
     CHECK(history.redo_depth() == 0);
 }
 

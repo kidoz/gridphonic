@@ -86,6 +86,7 @@ formatx_dep = dependency(
 
 core_sources = files(
     'src/core/project.cpp',
+    'src/core/pattern.cpp',
     'src/core/tempo_map.cpp',
 )
 gridphonic_core = static_library(
@@ -259,7 +260,7 @@ if get_option('build_tests')
     catch2_dep = dependency('catch2-with-main', fallback: ['catch2', 'catch2_with_main_dep'])
     test_exe = executable(
         'gridphonic_tests',
-        files('tests/gridphonic_tests.cpp'),
+        files('tests/gridphonic_tests.cpp', 'tests/tracker_editing_tests.cpp'),
         dependencies: [
             catch2_dep,
             ctorwire_dep,

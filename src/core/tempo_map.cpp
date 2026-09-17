@@ -49,7 +49,12 @@ std::expected<void, std::string> TempoMap::add_tempo_change(PpqTick tick, TempoB
     if (!std::isfinite(bpm.value) || bpm.value <= 0.0) {
         return std::unexpected{"tempo BPM must be finite and positive"};
     }
-    tempo_changes_.push_back({tick, bpm});
+    auto existing = std::ranges::find(tempo_changes_, tick, &TempoChange::tick);
+    if (existing != tempo_changes_.end()) {
+        existing->bpm = bpm;
+    } else {
+        tempo_changes_.push_back({tick, bpm});
+    }
     sort_and_deduplicate();
     return {};
 }
@@ -63,7 +68,12 @@ std::expected<void, std::string> TempoMap::add_time_signature_change(PpqTick tic
     if (signature.numerator == 0 || signature.denominator == 0) {
         return std::unexpected{"time signature values must be positive"};
     }
-    time_signature_changes_.push_back({tick, signature});
+    auto existing = std::ranges::find(time_signature_changes_, tick, &TimeSignatureChange::tick);
+    if (existing != time_signature_changes_.end()) {
+        existing->signature = signature;
+    } else {
+        time_signature_changes_.push_back({tick, signature});
+    }
     sort_and_deduplicate();
     return {};
 }

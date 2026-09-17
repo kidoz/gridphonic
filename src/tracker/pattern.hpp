@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/types.hpp"
+#include "core/pattern.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -8,59 +8,16 @@
 
 namespace gridphonic::tracker {
 
-enum class EffectKind : std::uint8_t
-{
-    None,
-    Arpeggio,
-    PortamentoUp,
-    PortamentoDown,
-    TonePortamento,
-    Vibrato,
-    Tremolo,
-    VolumeSlide,
-    PanningSlide,
-    PatternBreak,
-    PositionJump,
-    Retrigger,
-    NoteDelay,
-    NoteCut,
-};
-
-struct PatternCell
-{
-    std::optional<std::uint8_t> note;
-    std::optional<std::uint16_t> instrument;
-    std::optional<std::uint8_t> volume;
-    std::optional<std::int8_t> pan;
-    EffectKind effect{EffectKind::None};
-    std::uint8_t effect_value{};
-};
+using core::EffectKind;
+using core::NoteAction;
+using core::Pattern;
+using core::PatternCell;
 
 struct TrackerEvent
 {
     core::PpqTick tick{};
     std::uint16_t channel{};
     PatternCell cell;
-};
-
-class Pattern
-{
-  public:
-    Pattern(std::uint16_t channels, std::uint16_t rows);
-
-    [[nodiscard]] std::uint16_t channels() const;
-    [[nodiscard]] std::uint16_t rows() const;
-    [[nodiscard]] PatternCell& cell(std::uint16_t row, std::uint16_t channel);
-    [[nodiscard]] const PatternCell& cell(std::uint16_t row, std::uint16_t channel) const;
-    void insert_row(std::uint16_t row);
-    void delete_row(std::uint16_t row);
-
-  private:
-    std::uint16_t channels_{};
-    std::uint16_t rows_{};
-    std::vector<PatternCell> cells_;
-
-    [[nodiscard]] std::size_t index(std::uint16_t row, std::uint16_t channel) const;
 };
 
 class PatternOrder
