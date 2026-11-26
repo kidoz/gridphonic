@@ -328,7 +328,18 @@ TEST_CASE("DSP gain, pan law, dither, and measurement are deterministic")
 
     gridphonic::dsp::TpdfDither a{123};
     gridphonic::dsp::TpdfDither b{123};
-    CHECK(a.next(1.0F) == Catch::Approx(b.next(1.0F)));
+    gridphonic::dsp::TpdfDither other{124};
+    // Reference values computed from the generator's integer algorithm, compared exactly.
+    CHECK(a.next(1.0F) == 0x1.d7c7e8p-3F);
+    CHECK(a.next(1.0F) == 0x1.10d810p-2F);
+    CHECK(a.next(1.0F) == -0x1.3aac38p-1F);
+    CHECK(b.next(1.0F) == 0x1.d7c7e8p-3F);
+    CHECK(other.next(1.0F) != 0x1.d7c7e8p-3F);
+    gridphonic::dsp::TpdfDither sequence{7};
+    for (int index = 0; index < 10000; ++index) {
+        const float noise = sequence.next(1.0F / 8388607.0F);
+        CHECK(std::abs(noise) < 1.0F / 8388607.0F);
+    }
 }
 
 TEST_CASE("Audio scheduler returns sample offsets inside a block with stable ordering")
@@ -351,10 +362,40 @@ TEST_CASE("Audio scheduler returns sample offsets inside a block with stable ord
     CHECK(events[2].offset == 2);
 
     std::array<gridphonic::audio::BlockEvent, 2> fixed_output{};
-    const std::size_t written = scheduler.events_for_block_into(
+    const auto fitted = scheduler.events_for_block_into(
         gridphonic::core::SampleFrame{128}, gridphonic::core::FramesPerBuffer{64}, fixed_output);
-    CHECK(written == 2);
-    CHECK(fixed_output[0].offset == 0);
+    CHECK(fitted.written == 2);
+    CHECK(fitted.dropped == 1); // the third event of the block did not fit and is counted
+    CHECK(fixed_output.at(0).offset == 0);
+}
+
+TEST_CASE("Scheduler search stays exact for events far beyond the first block")
+{
+    namespace audio = gridphonic::audio;
+    audio::EventScheduler scheduler;
+    std::vector<audio::ScheduledEvent> events;
+    for (std::int64_t frame = 0; frame < 14000; frame += 7) {
+        events.push_back({.frame = gridphonic::core::SampleFrame{frame},
+                          .kind = audio::ScheduledEventKind::NoteOn});
+    }
+    std::ranges::reverse(events); // the scheduler must not rely on input order
+    scheduler.set_events(std::move(events));
+
+    for (const std::int64_t start : {0LL, 255LL, 7000LL, 7001LL, 13993LL, 13999LL, 999999LL}) {
+        const auto block = scheduler.events_for_block(gridphonic::core::SampleFrame{start},
+                                                      gridphonic::core::FramesPerBuffer{256});
+        std::vector<std::uint32_t> expected;
+        for (std::int64_t frame = start; frame < start + 256; ++frame) {
+            if (frame % 7 == 0 && frame < 14000) {
+                expected.push_back(static_cast<std::uint32_t>(frame - start));
+            }
+        }
+        INFO(start);
+        REQUIRE(block.size() == expected.size());
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            CHECK(block.at(index).offset == expected.at(index));
+        }
+    }
 }
 
 TEST_CASE("Bounded queue reports overflow without allocation")
@@ -450,6 +491,151 @@ TEST_CASE("Click playback engine renders scheduled snapshot events across block 
     CHECK(engine.position().value == 512);
 }
 
+TEST_CASE("Click playback stays defined for an absurd click length, frames and amplitude")
+{
+    using namespace gridphonic;
+    const auto settings = audio::ClickPlaybackConfig{
+        .sample_rate = core::SampleRate{48000},
+        .frames_per_buffer = core::FramesPerBuffer{256},
+        .channels = 2,
+        .amplitude = 0.5F,
+        .click_length_ms = 1.0e300,
+    };
+    const auto snapshot = audio::PlaybackSnapshot{
+        .settings =
+            audio::PlaybackSnapshotSettings{
+                .sample_rate = core::SampleRate{48000},
+                .frames_per_buffer = core::FramesPerBuffer{256},
+                .channels = 2,
+                .click_amplitude = 0.5F,
+                .click_length_ms = 1.0e300,
+            },
+        .events = {audio::ScheduledEvent{.frame = core::SampleFrame{10},
+                                         .kind = audio::ScheduledEventKind::NoteOn,
+                                         .data2 = 127},
+                   audio::ScheduledEvent{
+                       .frame = core::SampleFrame{std::numeric_limits<std::int64_t>::max() - 5},
+                       .kind = audio::ScheduledEventKind::NoteOn,
+                       .data2 = 127}},
+        .duration = core::SampleFrame{48000},
+    };
+
+    audio::ClickPlaybackEngine engine{settings};
+    engine.load_snapshot(snapshot);
+    engine.start();
+    std::array<float, 512> output{};
+    engine.render_interleaved(output, core::FramesPerBuffer{256});
+    CHECK(output.at(20) == Catch::Approx(0.5F)); // frame 10, left channel: the click's first sample
+    CHECK(std::ranges::all_of(output, [](float sample) { return std::isfinite(sample); }));
+
+    // load_snapshot() applies the snapshot's settings, so an unusable amplitude arrives that way.
+    auto unusable = snapshot;
+    unusable.settings.click_amplitude = std::numeric_limits<float>::quiet_NaN();
+    audio::ClickPlaybackEngine silent{settings};
+    silent.load_snapshot(unusable);
+    silent.start();
+    silent.render_interleaved(output, core::FramesPerBuffer{256});
+    CHECK(std::ranges::all_of(output, [](float sample) { return sample == 0.0F; }));
+}
+
+TEST_CASE("Snapshot builders refuse unbounded settings")
+{
+    using namespace gridphonic;
+    const core::Project project;
+    CHECK_FALSE(audio::build_project_metronome_snapshot(
+        project, audio::PlaybackSnapshotBuildOptions{
+                     .metronome_beats = std::numeric_limits<std::uint32_t>::max()}));
+    CHECK_FALSE(audio::build_project_metronome_snapshot(
+        project, audio::PlaybackSnapshotBuildOptions{.settings = {.click_length_ms = 1.0e300}}));
+    CHECK_FALSE(audio::build_project_metronome_snapshot(
+        project, audio::PlaybackSnapshotBuildOptions{
+                     .settings = {.sample_rate = core::SampleRate{768001}}}));
+    CHECK(audio::build_project_metronome_snapshot(
+        project,
+        audio::PlaybackSnapshotBuildOptions{
+            .settings = {.sample_rate = core::SampleRate{768000}, .click_length_ms = 1000.0},
+            .metronome_beats = 65536,
+        }));
+}
+
+TEST_CASE("Offline rendering matches live block rendering sample for sample")
+{
+    using namespace gridphonic;
+    const std::vector<audio::ScheduledEvent> events{
+        {.frame = core::SampleFrame{0}, .kind = audio::ScheduledEventKind::NoteOn, .data2 = 127},
+        {.frame = core::SampleFrame{100}, .kind = audio::ScheduledEventKind::NoteOn, .data2 = 64},
+        {.frame = core::SampleFrame{120}, .kind = audio::ScheduledEventKind::NoteOn, .data2 = 100},
+        {.frame = core::SampleFrame{5000}, .kind = audio::ScheduledEventKind::NoteOn, .data2 = 32},
+        {.frame = core::SampleFrame{19999}, .kind = audio::ScheduledEventKind::NoteOn, .data2 = 90},
+    };
+    const audio::RenderSettings settings{.sample_rate = core::SampleRate{48000}, .channels = 2};
+    const core::SampleFrame duration{20000};
+    const auto offline = audio::OfflineRenderer{}.render_click_track(events, duration, settings);
+    REQUIRE(offline);
+    REQUIRE(offline->interleaved.size() == 40000);
+
+    // Live playback uses the device's block size; it must not change a single sample.
+    audio::ClickPlaybackEngine live{audio::ClickPlaybackConfig{
+        .sample_rate = settings.sample_rate,
+        .frames_per_buffer = core::FramesPerBuffer{256},
+        .channels = settings.channels,
+        .amplitude = 1.0F,
+        .click_length_ms = 5.0,
+    }};
+    live.load_snapshot(audio::PlaybackSnapshot{
+        .settings = {.sample_rate = settings.sample_rate,
+                     .frames_per_buffer = core::FramesPerBuffer{256},
+                     .channels = settings.channels,
+                     .click_amplitude = 1.0F,
+                     .click_length_ms = 5.0},
+        .events = events,
+        .duration = duration,
+    });
+    live.start();
+    const std::size_t block_samples = std::size_t{256} * settings.channels;
+    std::vector<float> rendered(static_cast<std::size_t>(duration.value) * settings.channels);
+    for (std::size_t offset = 0; offset < rendered.size(); offset += block_samples) {
+        const std::size_t count = std::min(block_samples, rendered.size() - offset);
+        live.render_interleaved(
+            std::span<float>{rendered}.subspan(offset, count),
+            core::FramesPerBuffer{static_cast<std::uint32_t>(count / settings.channels)});
+    }
+    CHECK(offline->interleaved == rendered);
+}
+
+TEST_CASE("Offline renderer reports unusable settings instead of throwing")
+{
+    using namespace gridphonic;
+    const audio::OfflineRenderer renderer;
+    CHECK_FALSE(renderer.render_click_track({}, core::SampleFrame{-8}, audio::RenderSettings{}));
+    CHECK_FALSE(renderer.render_click_track({}, core::SampleFrame{8},
+                                            audio::RenderSettings{.channels = 0}));
+    CHECK_FALSE(renderer.render_click_track(
+        {}, core::SampleFrame{std::numeric_limits<std::int64_t>::max() - 1},
+        audio::RenderSettings{.channels = 0xFFFF}));
+    CHECK(renderer.render_click_track({}, core::SampleFrame{0}, audio::RenderSettings{}));
+}
+
+TEST_CASE("TempoMap validates its resolution and saturates instead of wrapping")
+{
+    using namespace gridphonic::core;
+    CHECK_THROWS_AS((TempoMap{PpqResolution{0}}), std::invalid_argument);
+    CHECK_THROWS_AS((TempoMap{PpqResolution{-960}}), std::invalid_argument);
+    const TempoMap tempo;
+    constexpr auto max_tick = std::numeric_limits<std::int64_t>::max();
+    CHECK(tempo.seconds_to_tick(Seconds{std::numeric_limits<double>::infinity()}).value ==
+          max_tick);
+    CHECK(tempo.seconds_to_tick(Seconds{1.0e300}).value == max_tick);
+    CHECK(tempo.seconds_to_tick(Seconds{std::numeric_limits<double>::quiet_NaN()}).value == 0);
+    CHECK(tempo.seconds_to_tick(Seconds{-1.0}).value == 0);
+    CHECK(tempo.seconds_to_tick(Seconds{0.5}).value == 960);
+    // Saturated, not wrapped: values outside int64 clamp to the largest representable frame.
+    CHECK(tempo.tick_to_sample_frame(PpqTick{max_tick}, SampleRate{48000}).value ==
+          9223372036854774784LL);
+    CHECK(tempo.tick_to_sample_frame(PpqTick{-max_tick}, SampleRate{48000}).value == 0);
+    CHECK(tempo.tick_to_sample_frame(PpqTick{960}, SampleRate{48000}).value == 24000); // 120 BPM
+}
+
 TEST_CASE("Offline renderer is deterministic and WAV export supports float and PCM24")
 {
     const gridphonic::audio::OfflineRenderer renderer;
@@ -460,15 +646,16 @@ TEST_CASE("Offline renderer is deterministic and WAV export supports float and P
     };
     const auto result = renderer.render_click_track(events, gridphonic::core::SampleFrame{8},
                                                     gridphonic::audio::RenderSettings{});
-    REQUIRE(result.interleaved.size() == 16);
-    CHECK(result.interleaved[8] == Catch::Approx(1.0F));
+    REQUIRE(result);
+    REQUIRE(result->interleaved.size() == 16);
+    CHECK(result->interleaved.at(8) == Catch::Approx(1.0F));
 
     const auto float_wav = gridphonic::io::encode_wav(
-        result.interleaved,
+        result->interleaved,
         gridphonic::io::WavWriteOptions{.format = gridphonic::io::WavFormat::Float32});
     const auto pcm_wav = gridphonic::io::encode_wav(
-        result.interleaved, gridphonic::io::WavWriteOptions{
-                                .format = gridphonic::io::WavFormat::Pcm24, .dither_seed = 99});
+        result->interleaved, gridphonic::io::WavWriteOptions{
+                                 .format = gridphonic::io::WavFormat::Pcm24, .dither_seed = 99});
     REQUIRE(float_wav.has_value());
     REQUIRE(pcm_wav.has_value());
     CHECK((*float_wav)[0] == 'R');

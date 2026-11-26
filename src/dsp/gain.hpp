@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <random>
 #include <span>
 
 namespace gridphonic::dsp {
@@ -23,6 +22,10 @@ struct PeakRms
 void apply_gain(std::span<float> samples, float gain);
 [[nodiscard]] PeakRms measure_peak_rms(std::span<const float> samples);
 
+/// Triangular-probability-density dither noise in (-lsb, lsb).
+///
+/// The sequence depends only on the seed and on integer and exactly represented float
+/// arithmetic, so the same seed yields the same samples with every standard library.
 class TpdfDither
 {
   public:
@@ -30,8 +33,7 @@ class TpdfDither
     [[nodiscard]] float next(float lsb);
 
   private:
-    std::mt19937 rng_;
-    std::uniform_real_distribution<float> distribution_;
+    std::uint64_t state_;
 };
 
 } // namespace gridphonic::dsp

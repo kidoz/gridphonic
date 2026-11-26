@@ -19,6 +19,13 @@ struct ClickPlaybackConfig
     double click_length_ms{5.0};
 };
 
+/// Renders the note-on events of one immutable snapshot, one block at a time.
+///
+/// Thread contract: `render_interleaved()`, `is_playing()`, `position()`, `start()`, `stop()`
+/// and `reset()` may run on the audio thread. `configure()` and `load_snapshot()` replace the
+/// event list and the settings that the render loop reads, so a caller must make sure that no
+/// render call is in flight, for example by stopping the device and waiting for its callback to
+/// return, before calling them.
 class ClickPlaybackEngine
 {
   public:

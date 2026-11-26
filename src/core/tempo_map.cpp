@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace gridphonic::core {
 namespace {
@@ -12,17 +13,25 @@ namespace {
     return 60.0 / (bpm.value * static_cast<double>(ppq.value));
 }
 
+// Converting a double outside this range to int64_t has an unspecified result.
+constexpr double int64_limit = 9223372036854774784.0;
+
 [[nodiscard]] std::int64_t round_sample(double value, RoundingPolicy policy)
 {
+    // A NaN has no meaningful frame; map it to zero instead of an unspecified result.
+    if (std::isnan(value)) {
+        return 0;
+    }
+    const double bounded = std::clamp(value, -int64_limit, int64_limit);
     switch (policy) {
     case RoundingPolicy::Nearest:
-        return static_cast<std::int64_t>(std::llround(value));
+        return static_cast<std::int64_t>(std::llround(bounded));
     case RoundingPolicy::Floor:
-        return static_cast<std::int64_t>(std::floor(value));
+        return static_cast<std::int64_t>(std::floor(bounded));
     case RoundingPolicy::Ceiling:
-        return static_cast<std::int64_t>(std::ceil(value));
+        return static_cast<std::int64_t>(std::ceil(bounded));
     }
-    return static_cast<std::int64_t>(std::llround(value));
+    return static_cast<std::int64_t>(std::llround(bounded));
 }
 
 } // namespace
@@ -31,6 +40,10 @@ TempoMap::TempoMap(PpqResolution ppq)
     : ppq_(ppq), tempo_changes_{{PpqTick{0}, TempoBpm{120.0}}},
       time_signature_changes_{{PpqTick{0}, TimeSignature{4, 4}}}
 {
+    // Every conversion divides by the resolution, so a non-positive one can never be valid.
+    if (ppq.value <= 0) {
+        throw std::invalid_argument{"PPQ resolution must be positive"};
+    }
 }
 
 PpqResolution TempoMap::ppq() const
@@ -110,29 +123,42 @@ Seconds TempoMap::tick_to_seconds(PpqTick tick) const
 
 PpqTick TempoMap::seconds_to_tick(Seconds seconds) const
 {
-    if (seconds.value <= 0.0) {
+    // Non-positive and NaN inputs map to the start of the song, +inf to its last tick. Both
+    // saturate instead of depending on where a comparison against NaN happens to fail.
+    if (!(seconds.value > 0.0)) {
         return PpqTick{0};
     }
 
+    constexpr std::int64_t max_tick = std::numeric_limits<std::int64_t>::max();
+    constexpr double two_pow63 = 9223372036854775808.0;
     double consumed_seconds = 0.0;
     for (std::size_t index = 0; index < tempo_changes_.size(); ++index) {
         const TempoChange& current = tempo_changes_[index];
+        const bool last = index + 1 == tempo_changes_.size();
         const std::int64_t segment_start = current.tick.value;
-        const std::int64_t segment_end = index + 1 < tempo_changes_.size()
-                                             ? tempo_changes_[index + 1].tick.value
-                                             : std::numeric_limits<std::int64_t>::max();
+        const std::int64_t segment_length =
+            last ? 0 : tempo_changes_[index + 1].tick.value - segment_start;
+        // The final tempo holds until the last tick, so any finite time falls inside it.
         const double segment_seconds =
-            static_cast<double>(segment_end - segment_start) * seconds_per_tick(current.bpm, ppq_);
+            last ? std::numeric_limits<double>::infinity()
+                 : static_cast<double>(segment_length) * seconds_per_tick(current.bpm, ppq_);
 
         if (consumed_seconds + segment_seconds >= seconds.value) {
             const double remaining = seconds.value - consumed_seconds;
-            const auto ticks = static_cast<std::int64_t>(
-                std::llround(remaining / seconds_per_tick(current.bpm, ppq_)));
-            return PpqTick{segment_start + ticks};
+            const double ticks = std::round(remaining / seconds_per_tick(current.bpm, ppq_));
+            if (!(ticks < two_pow63)) {
+                return PpqTick{max_tick};
+            }
+            const auto whole = static_cast<std::int64_t>(ticks);
+            if (whole > max_tick - segment_start) {
+                return PpqTick{max_tick};
+            }
+            const std::int64_t bounded = last ? whole : std::min(whole, segment_length);
+            return PpqTick{segment_start + bounded};
         }
         consumed_seconds += segment_seconds;
     }
-    return PpqTick{0};
+    return PpqTick{max_tick};
 }
 
 SampleFrame TempoMap::tick_to_sample_frame(PpqTick tick, SampleRate sample_rate,

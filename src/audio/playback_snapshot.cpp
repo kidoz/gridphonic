@@ -8,11 +8,18 @@
 namespace gridphonic::audio {
 namespace {
 
+// Snapshot sizes are bounded so that one build cannot allocate without limit or hand the
+// playback engine a configuration whose work per block is unbounded.
+constexpr std::uint32_t max_sample_rate = 768000; // four times the highest supported rate
+constexpr std::uint32_t max_metronome_beats = 65536;
+constexpr double max_click_length_ms = 1000.0;
+
 [[nodiscard]] std::expected<void, std::string>
 validate_options(const PlaybackSnapshotBuildOptions& options)
 {
-    if (options.settings.sample_rate.value == 0) {
-        return std::unexpected{"sample rate must be positive"};
+    if (options.settings.sample_rate.value == 0 ||
+        options.settings.sample_rate.value > max_sample_rate) {
+        return std::unexpected{"sample rate must be in 1..768000"};
     }
     if (options.settings.frames_per_buffer.value == 0) {
         return std::unexpected{"frames per buffer must be positive"};
@@ -25,11 +32,12 @@ validate_options(const PlaybackSnapshotBuildOptions& options)
         return std::unexpected{"click amplitude must be finite and in [0, 1]"};
     }
     if (!std::isfinite(options.settings.click_length_ms) ||
-        options.settings.click_length_ms <= 0.0) {
-        return std::unexpected{"click length must be finite and positive"};
+        options.settings.click_length_ms <= 0.0 ||
+        options.settings.click_length_ms > max_click_length_ms) {
+        return std::unexpected{"click length must be finite and at most 1000 ms"};
     }
-    if (options.metronome_beats == 0) {
-        return std::unexpected{"metronome beat count must be positive"};
+    if (options.metronome_beats == 0 || options.metronome_beats > max_metronome_beats) {
+        return std::unexpected{"metronome beat count must be in 1..65536"};
     }
     return {};
 }

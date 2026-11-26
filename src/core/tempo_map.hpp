@@ -28,9 +28,11 @@ struct TimeSignatureChange
     TimeSignature signature{};
 };
 
+/// Tick/second/sample-frame conversion over a segmented tempo map.
 class TempoMap
 {
   public:
+    /// @throw std::invalid_argument when `ppq` is not positive.
     explicit TempoMap(PpqResolution ppq = PpqResolution{960});
 
     [[nodiscard]] PpqResolution ppq() const;

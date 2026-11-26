@@ -35,11 +35,22 @@ struct BlockEvent
     ScheduledEvent event;
 };
 
+/// Outcome of collecting the events of one block into caller-owned storage.
+struct BlockEvents
+{
+    std::size_t written{}; ///< Events copied into the output storage.
+    std::size_t dropped{}; ///< Events of this block that did not fit into the storage.
+};
+
 class EventScheduler
 {
   public:
+    /// Replaces the scheduled events. Not safe to call while another thread reads them.
     void set_events(std::vector<ScheduledEvent> events);
-    [[nodiscard]] std::size_t events_for_block_into(core::SampleFrame block_start,
+    /// Collects the events inside [block_start, block_start + frames_per_buffer) in schedule
+    /// order. Allocates nothing and takes time logarithmic in the event count plus the number
+    /// of events copied.
+    [[nodiscard]] BlockEvents events_for_block_into(core::SampleFrame block_start,
                                                     core::FramesPerBuffer frames_per_buffer,
                                                     std::span<BlockEvent> output) const;
     [[nodiscard]] std::vector<BlockEvent>
