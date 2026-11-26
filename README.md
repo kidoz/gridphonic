@@ -86,7 +86,8 @@ note-off, `2` for cut, and Delete/Backspace to clear while entry is armed. Arrow
 Home/End/Page Up/Page Down navigate. Escape disarms entry. Entries advance one row.
 
 **Repeat** shares the selected pattern; **Up/Down/Remove** edit its order occurrences.
-Undo/Redo restores edits. Use Ctrl/Cmd+S (or Save As) and enter a full `.gridphonic` path;
+Undo/Redo restores edits. Space starts and stops the metronome. Use Ctrl/Cmd+S (or Save As) and
+enter a full `.gridphonic` path;
 Ctrl/Cmd+O opens it again. New/Open/window close prompt for unsaved changes. File operations
 run in the background and temporarily block musical edits. The current history retains
 16 states. Instrument/effect-column editing and piano-roll editing are not implemented yet.

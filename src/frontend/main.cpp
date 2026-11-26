@@ -106,6 +106,7 @@ struct UiContext
     std::shared_ptr<TrackerGrid> tracker;
     std::shared_ptr<Box> order_box;
     std::shared_ptr<nk::SpinButton> tempo;
+    std::shared_ptr<PushButton> play_button;
     std::shared_ptr<PushButton> undo_button;
     std::shared_ptr<PushButton> redo_button;
     nk::EventLoop* event_loop = nullptr;
@@ -140,20 +141,76 @@ void open_preferences(const std::shared_ptr<UiContext>& ctx);
 void open_export(const std::shared_ptr<UiContext>& ctx);
 std::shared_ptr<nk::Widget> build_workstation(const std::shared_ptr<UiContext>& ctx);
 
+void refresh_transport(const std::shared_ptr<UiContext>& ctx);
+void toggle_transport(const std::shared_ptr<UiContext>& ctx);
 void refresh_project(const std::shared_ptr<UiContext>& ctx, bool rebuild_order);
 void project_command(const std::shared_ptr<UiContext>& ctx, std::string_view command);
 
-void show_project_error(const std::shared_ptr<UiContext>& ctx, const std::string& message)
+/// Logs a failure and shows it to the user. The title names the operation that failed.
+void show_error(const std::shared_ptr<UiContext>& ctx, std::string_view category,
+                std::string_view log_message, std::string title, const std::string& message)
 {
     const std::array fields{gridphonic::app::LogField{.key = "error", .value = message}};
-    ctx->logger->error("project.ui", "project operation failed", fields);
-    auto dialog = nk::Dialog::create("Project operation failed", message);
+    ctx->logger->error(category, log_message, fields);
+    auto dialog = nk::Dialog::create(std::move(title), message);
     dialog->add_button("Close", nk::DialogResponse::Close);
     dialog->present(*ctx->window);
 }
 
+void show_project_error(const std::shared_ptr<UiContext>& ctx, const std::string& message)
+{
+    show_error(ctx, "project.ui", "project operation failed", "Project operation failed", message);
+}
+
+/// Left-hand status segments: transport state, playback backend and the fixed device format.
+[[nodiscard]] std::vector<Segment> status_segments(const UiContext& ctx)
+{
+    const auto& p = ctx.palette;
+    const auto font = mono(11.0F, nk::FontWeight::Regular);
+    return {
+        {ctx.controller->transport_playing() ? "Playing" : "Ready",
+         sans(11.0F, nk::FontWeight::Medium), p.text_secondary},
+        sep(p),
+        {std::string{ctx.controller->playback_backend_name()}, font, p.text_tertiary},
+        sep(p),
+        {"48 kHz \xC2\xB7 256", font, p.text_tertiary},
+        sep(p),
+        {"0 xruns", font, p.text_tertiary},
+    };
+}
+
+/// Makes the Play button and the status bar agree with the transport, whatever changed it.
+void refresh_transport(const std::shared_ptr<UiContext>& ctx)
+{
+    const bool playing = ctx->controller->transport_playing();
+    if (ctx->play_button) {
+        ctx->play_button->set_active(playing);
+        ctx->play_button->set_style(playing ? PushButton::Style::Primary
+                                            : PushButton::Style::AccentOutline);
+        ctx->play_button->set_text(playing ? "II" : "\xE2\x96\xB6");
+    }
+    if (ctx->status_bar) {
+        ctx->status_bar->set_left(status_segments(*ctx));
+    }
+}
+
+void toggle_transport(const std::shared_ptr<UiContext>& ctx)
+{
+    if (ctx->controller->transport_playing()) {
+        ctx->controller->stop_transport();
+    } else if (const auto result = ctx->controller->play_transport(); !result) {
+        // Report the failure instead of leaving a "Playing" state with nothing playing.
+        show_error(ctx, "ui.transport", "transport start failed", "Playback could not start",
+                   result.error());
+    }
+    refresh_transport(ctx);
+    log_action(*ctx->logger,
+               ctx->controller->transport_playing() ? "transport.play" : "transport.stop");
+}
+
 void refresh_project(const std::shared_ptr<UiContext>& ctx, bool rebuild_order)
 {
+    refresh_transport(ctx);
     const auto& project = ctx->controller->project();
     const auto& order = project.order();
     if (ctx->selected_order >= order.size()) {
@@ -445,6 +502,14 @@ class WorkstationRoot final : public Box
         if (!ctx) {
             return false;
         }
+        // Space is play/stop. A dialog's text field consumes the spaces typed into it, so this
+        // only sees a Space that reached the main window.
+        if (event.key == nk::KeyCode::Space &&
+            (event.modifiers & (nk::Modifiers::Ctrl | nk::Modifiers::Super | nk::Modifiers::Alt |
+                                nk::Modifiers::Shift)) == nk::Modifiers::None) {
+            toggle_transport(ctx);
+            return true;
+        }
         const bool shift = (event.modifiers & nk::Modifiers::Shift) != nk::Modifiers::None;
         if ((event.modifiers & (nk::Modifiers::Ctrl | nk::Modifiers::Super)) !=
             nk::Modifiers::None) {
@@ -549,40 +614,31 @@ class WorkstationRoot final : public Box
     play->ensure_accessible().set_name("Play");
     stop->ensure_accessible().set_name("Stop");
     loop->ensure_accessible().set_name("Loop");
+    ctx->play_button = play;
 
-    (void)play->on_clicked().connect([ctx, play] {
-        const bool now_playing = !play->active();
-        play->set_active(now_playing);
-        if (now_playing) {
-            play->set_style(PushButton::Style::Primary);
-            play->set_text("II");
-            const auto play_result = ctx->controller->play_transport();
-            if (!play_result) {
-                const std::array fields{
-                    gridphonic::app::LogField{.key = "error", .value = play_result.error()}};
-                ctx->logger->error("ui.transport", "transport.play failed", fields);
-            }
-            if (ctx->status_bar) {
-                ctx->status_bar->set_left({{"Playing", sans(11.0F, nk::FontWeight::Medium),
-                                            ctx->palette.text_secondary}});
-            }
-        } else {
-            play->set_style(PushButton::Style::AccentOutline);
-            play->set_text("\xE2\x96\xB6");
-            ctx->controller->stop_transport();
+    // A slot lives inside its widget, so it must not hold a strong reference to that widget or
+    // to anything that owns it; otherwise the widget could never be destroyed.
+    const std::weak_ptr<UiContext> transport_context = ctx;
+    (void)play->on_clicked().connect([transport_context] {
+        if (auto locked = transport_context.lock()) {
+            toggle_transport(locked);
         }
-        log_action(*ctx->logger, now_playing ? "transport.play" : "transport.pause");
     });
-    (void)stop->on_clicked().connect([ctx, play] {
-        play->set_active(false);
-        play->set_style(PushButton::Style::AccentOutline);
-        play->set_text("\xE2\x96\xB6");
-        ctx->controller->stop_transport();
-        log_action(*ctx->logger, "transport.stop");
+    (void)stop->on_clicked().connect([transport_context] {
+        if (auto locked = transport_context.lock()) {
+            locked->controller->stop_transport();
+            refresh_transport(locked);
+            log_action(*locked->logger, "transport.stop");
+        }
     });
-    (void)loop->on_clicked().connect([ctx, loop] {
-        loop->set_active(!loop->active());
-        log_action(*ctx->logger, "transport.loop");
+    const std::weak_ptr<PushButton> loop_button = loop;
+    (void)loop->on_clicked().connect([transport_context, loop_button] {
+        const auto locked = transport_context.lock();
+        const auto button = loop_button.lock();
+        if (locked != nullptr && button != nullptr) {
+            button->set_active(!button->active());
+            log_action(*locked->logger, "transport.loop");
+        }
     });
     add(play);
     add(stop);
@@ -900,15 +956,9 @@ void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>
     const auto& p = ctx->palette;
     auto bar = StripWidget::create(p, kStatusBar, p.bg_panel);
     bar->pad(12.0F).top_hairline(p.border_hairline).lead_dot(p.state_ok);
-    const auto f = mono(11.0F, nk::FontWeight::Regular);
-    bar->left({"Ready", sans(11.0F, nk::FontWeight::Medium), p.text_secondary});
-    bar->left(sep(p));
-    bar->left({std::string{ctx->controller->playback_backend_name()}, f, p.text_tertiary});
-    bar->left(sep(p));
-    bar->left({"48 kHz \xC2\xB7 256", f, p.text_tertiary});
-    bar->left(sep(p));
-    bar->left({"0 xruns", f, p.text_tertiary});
-    bar->right({"Sel: CH4 \xC2\xB7 Row 06 \xC2\xB7 C-5 06 48 A08", f, p.text_dim});
+    bar->set_left(status_segments(*ctx));
+    bar->right({"Sel: CH4 \xC2\xB7 Row 06 \xC2\xB7 C-5 06 48 A08",
+                mono(11.0F, nk::FontWeight::Regular), p.text_dim});
     bar->ensure_accessible().set_role(nk::AccessibleRole::Status);
     bar->ensure_accessible().set_name("Application status");
     return bar;
