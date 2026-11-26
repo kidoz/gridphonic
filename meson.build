@@ -50,19 +50,20 @@ endif
 
 src_inc = include_directories('src')
 
-ctorwire_dep = dependency(
+# The pinned wraps are the only source of these dependencies. Looking for a system-installed
+# copy first would silently replace an inspected revision with whatever the machine has.
+ctorwire_project = subproject(
     'ctorwire',
-    fallback: ['ctorwire', 'ctorwire_dep'],
     default_options: [
         'build_tests=false',
         'build_examples=false',
         'werror=false',
     ],
 )
+ctorwire_dep = ctorwire_project.get_variable('ctorwire_dep')
 
-logspine_dep = dependency(
+logspine_project = subproject(
     'logspine',
-    fallback: ['logspine', 'logspine_dep'],
     default_options: [
         'build_examples=false',
         'build_tests=false',
@@ -71,10 +72,10 @@ logspine_dep = dependency(
         'werror=false',
     ],
 )
+logspine_dep = logspine_project.get_variable('logspine_dep')
 
-formatx_dep = dependency(
+formatx_project = subproject(
     'formatx',
-    fallback: ['formatx', 'formatx_dep'],
     default_options: [
         'benchmarks=false',
         'examples=false',
@@ -83,6 +84,7 @@ formatx_dep = dependency(
         'tests=false',
     ],
 )
+formatx_dep = formatx_project.get_variable('formatx_dep')
 
 core_sources = files(
     'src/core/project.cpp',
