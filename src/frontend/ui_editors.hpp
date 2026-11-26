@@ -63,6 +63,8 @@ class TrackerGrid final : public CanvasBase
         }
         pattern_id_ = id;
         announce_selection();
+        // The same id can now denote a pattern of another, smaller project.
+        keep_cursor_visible();
         queue_redraw();
     }
     void announce_selection()
@@ -90,6 +92,9 @@ class TrackerGrid final : public CanvasBase
     bool handle_mouse_event(const nk::MouseEvent& event) override
     {
         const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        if (event.type == nk::MouseEvent::Type::Scroll) {
+            return scroll(event, pattern);
+        }
         if (!pattern || event.button != 1 || event.type != nk::MouseEvent::Type::Press ||
             !allocation().contains({event.x, event.y})) {
             return false;
@@ -183,10 +188,12 @@ class TrackerGrid final : public CanvasBase
             return;
         }
         const float width = channel_width();
-        const auto visible_channels =
-            std::min<std::size_t>(pattern->data.channels() - first_channel_, 4);
+        const std::size_t first_column =
+            std::min(first_channel_, static_cast<std::size_t>(pattern->data.channels() - 1));
+        const auto visible_channels = std::min<std::size_t>(
+            static_cast<std::size_t>(pattern->data.channels()) - first_column, channel_columns);
         for (std::size_t column = 0; column < visible_channels; ++column) {
-            const auto channel = first_channel_ + column;
+            const auto channel = first_column + column;
             const auto track = controller_.project().find_track(pattern->channel_tracks[channel]);
             const float x = b.x + gutter_width_ + static_cast<float>(column) * width;
             draw_text_vcentered(ctx, {x + 8.0F, b.y}, header_height_, track ? track->name : "Track",
@@ -261,7 +268,9 @@ class TrackerGrid final : public CanvasBase
     [[nodiscard]] float channel_width() const
     {
         const auto* pattern = controller_.project().find_pattern(pattern_id_);
-        const auto count = pattern ? std::min<std::size_t>(pattern->data.channels(), 4) : 1;
+        const auto count = pattern != nullptr
+                               ? std::min<std::size_t>(pattern->data.channels(), channel_columns)
+                               : 1;
         return std::max(1.0F, (allocation().width - gutter_width_) / static_cast<float>(count));
     }
     [[nodiscard]] std::size_t visible_rows() const
@@ -269,20 +278,67 @@ class TrackerGrid final : public CanvasBase
         return static_cast<std::size_t>(std::max(
             1.0F, std::floor((allocation().height - header_height_ - 24.0F) / row_height_)));
     }
+    /// Highest row that can be the top of the viewport without looking past the last row.
+    [[nodiscard]] std::size_t last_first_row(const core::SongPattern& pattern) const
+    {
+        const auto rows = static_cast<std::size_t>(pattern.data.rows());
+        const std::size_t visible = visible_rows();
+        return rows > visible ? rows - visible : 0;
+    }
+    /// Highest channel that can be the leftmost one without leaving empty columns.
+    [[nodiscard]] static std::size_t last_first_channel(const core::SongPattern& pattern)
+    {
+        const auto channels = static_cast<std::size_t>(pattern.data.channels());
+        return channels > channel_columns ? channels - channel_columns : 0;
+    }
+    /// Scrolls the viewport without moving the cursor.
+    bool scroll(const nk::MouseEvent& event, const core::SongPattern* pattern)
+    {
+        if (pattern == nullptr || !allocation().contains({event.x, event.y})) {
+            return false;
+        }
+        // As in NodalKit's ScrollArea: pixel deltas for precise devices, 40 px per step otherwise.
+        const float step = event.precise_scrolling ? 1.0F : 40.0F;
+        scroll_carry_ += event.scroll_dy * step / row_height_;
+        const double rows = std::trunc(scroll_carry_);
+        scroll_carry_ -= static_cast<float>(rows);
+        first_row_ =
+            clamped_offset(static_cast<double>(first_row_) - rows, last_first_row(*pattern));
+        first_channel_ = clamped_offset(static_cast<double>(first_channel_) -
+                                            event.scroll_dx * step / channel_width(),
+                                        last_first_channel(*pattern));
+        queue_redraw();
+        return true;
+    }
+    [[nodiscard]] static std::size_t clamped_offset(double offset, std::size_t limit)
+    {
+        if (!(offset > 0.0)) {
+            return 0; // also covers NaN
+        }
+        return offset >= static_cast<double>(limit) ? limit : static_cast<std::size_t>(offset);
+    }
     void keep_cursor_visible()
     {
+        const auto* pattern = controller_.project().find_pattern(pattern_id_);
+        if (pattern == nullptr) {
+            return;
+        }
+        const std::size_t visible = visible_rows();
         if (selected_row_ < first_row_) {
             first_row_ = selected_row_;
         }
-        if (selected_row_ >= first_row_ + visible_rows()) {
-            first_row_ = selected_row_ - visible_rows() + 1;
+        if (selected_row_ >= first_row_ + visible) {
+            first_row_ = selected_row_ - visible + 1;
         }
+        // The viewport never looks past the end of the pattern.
+        first_row_ = std::min(first_row_, last_first_row(*pattern));
         if (selected_channel_ < first_channel_) {
             first_channel_ = selected_channel_;
         }
-        if (selected_channel_ >= first_channel_ + 4) {
-            first_channel_ = selected_channel_ - 3;
+        if (selected_channel_ >= first_channel_ + channel_columns) {
+            first_channel_ = selected_channel_ - (channel_columns - 1);
         }
+        first_channel_ = std::min(first_channel_, last_first_channel(*pattern));
     }
     bool enter_note(nk::KeyCode key)
     {
@@ -334,6 +390,7 @@ class TrackerGrid final : public CanvasBase
     static constexpr float gutter_width_ = 34.0F;
     static constexpr float header_height_ = 26.0F;
     static constexpr float row_height_ = 19.0F;
+    static constexpr std::size_t channel_columns = 4;
     Palette palette_;
     app::AppController& controller_;
     core::EntityId pattern_id_{};
@@ -344,6 +401,7 @@ class TrackerGrid final : public CanvasBase
     int octave_ = 4;
     bool edit_armed_ = false;
     bool editing_enabled_ = true;
+    float scroll_carry_ = 0.0F; // rows not yet consumed by whole-row scrolling
     nk::Signal<std::string> selection_changed_;
     nk::Signal<> edited_;
 };
