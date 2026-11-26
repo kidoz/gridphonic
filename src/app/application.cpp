@@ -247,9 +247,4 @@ std::expected<void, std::string> write_project_file(const std::filesystem::path&
     return io::save_project(path, project);
 }
 
-CompositionRoot make_composition_root()
-{
-    return CompositionRoot{};
-}
-
 } // namespace gridphonic::app
