@@ -1,8 +1,10 @@
 #include "app/application.hpp"
 #include "core/project.hpp"
 #include "io/project_repository.hpp"
+#include "io/wav_writer.hpp"
 #include "tracker/pattern.hpp"
 
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <filesystem>
@@ -304,4 +306,103 @@ TEST_CASE("Project parser rejects duplicate cells and dangling order and channel
     duplicate += cell;
     duplicate += R"(]}],"order":[1]})";
     CHECK_FALSE(io::parse_project(duplicate));
+}
+
+TEST_CASE("Saving follows symlinks and keeps the permission bits of the replaced file")
+{
+    using namespace gridphonic;
+    TemporaryDirectory directory;
+    const auto real = directory.file("real.gridphonic");
+    const auto link = directory.file("link.gridphonic");
+    {
+        std::ofstream file(real);
+        file << "original";
+    }
+    const auto private_bits =
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write;
+    std::filesystem::permissions(real, private_bits);
+    std::error_code error;
+    std::filesystem::create_symlink(real.filename(), link, error);
+    REQUIRE_FALSE(error);
+
+    core::Project project;
+    project.metadata().title = "Saved through the link";
+    REQUIRE(io::save_project(link, project));
+
+    CHECK(std::filesystem::is_symlink(std::filesystem::symlink_status(link)));
+    auto loaded = io::load_project(real);
+    REQUIRE(loaded);
+    CHECK(loaded->metadata().title == "Saved through the link");
+    const std::filesystem::perms mode_bits = std::filesystem::perms::owner_all |
+                                             std::filesystem::perms::group_all |
+                                             std::filesystem::perms::others_all;
+    CHECK((std::filesystem::status(real).permissions() & mode_bits) == private_bits);
+    for (const auto& entry : std::filesystem::directory_iterator(real.parent_path())) {
+        CHECK(entry.path().filename().string().find(".tmp-") == std::string::npos);
+    }
+}
+
+TEST_CASE("WAV writing replaces its target and never touches other temporary files")
+{
+    using namespace gridphonic;
+    TemporaryDirectory directory;
+    const auto target = directory.file("render.wav");
+    const auto unrelated = directory.file("render.wav.tmp");
+    {
+        std::ofstream file(unrelated);
+        file << "keep";
+    }
+    const std::array<float, 8> samples{0.0F, 0.5F, 1.0F, -1.0F, 0.25F, -0.25F, 0.0F, 0.0F};
+    const io::WavWriteOptions options{.format = io::WavFormat::Pcm24};
+    REQUIRE(io::write_wav_file(target, samples, options));
+    {
+        std::ifstream file(target, std::ios::binary);
+        std::string marker(4, '\0');
+        file.read(marker.data(), static_cast<std::streamsize>(marker.size()));
+        CHECK(marker == "RIFF");
+    }
+    {
+        std::ifstream file(unrelated);
+        std::string kept;
+        file >> kept;
+        CHECK(kept == "keep");
+    }
+    const auto blocked = directory.file("blocked.wav");
+    REQUIRE(std::filesystem::create_directory(blocked));
+    CHECK_FALSE(io::write_wav_file(blocked, samples, options));
+    for (const auto& entry : std::filesystem::directory_iterator(target.parent_path())) {
+        CHECK(entry.path().filename().string().find(".tmp-") == std::string::npos);
+    }
+}
+
+TEST_CASE("Project parser bounds object members and total values before checking duplicates")
+{
+    using namespace gridphonic;
+    core::Project project;
+    auto pattern = project.create_pattern("Pattern");
+    REQUIRE(pattern);
+    const auto text = io::serialize_project(project);
+    const auto with_probe = [&text](std::size_t count) {
+        std::string members;
+        for (std::size_t index = 0; index < count; ++index) {
+            if (index != 0) {
+                members += ',';
+            }
+            members += "\"member" + std::to_string(index) + "\":0";
+        }
+        return replace_once(text, R"("schema": 2)", "\"probe\": {" + members + R"(}, "schema": 2)");
+    };
+    CHECK(io::parse_project(with_probe(64)));
+    CHECK_FALSE(io::parse_project(with_probe(65)));
+    // Before the bound existed this document was accepted after a quadratic scan.
+    CHECK_FALSE(io::parse_project(with_probe(200000)));
+
+    std::string values = "\"probe\": [";
+    for (std::size_t index = 0; index < 2000001; ++index) {
+        values += "0,";
+    }
+    values += R"(0], "schema": 2)";
+    const auto rejected = io::parse_project(replace_once(text, R"("schema": 2)", values));
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().find("more than 2000000 JSON values") != std::string::npos);
 }

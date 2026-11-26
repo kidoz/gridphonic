@@ -1,11 +1,11 @@
 #include "io/wav_writer.hpp"
 
 #include "dsp/gain.hpp"
+#include "io/temporary_file.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
 
 namespace gridphonic::io {
@@ -117,20 +117,13 @@ std::expected<void, std::string> write_wav_file(const std::filesystem::path& pat
         return std::unexpected{bytes.error()};
     }
 
-    const std::filesystem::path temporary = path.string() + ".tmp";
-    {
-        std::ofstream output(temporary, std::ios::binary);
-        if (!output) {
-            return std::unexpected{"failed to open temporary WAV file"};
-        }
-        output.write(reinterpret_cast<const char*>(bytes->data()),
-                     static_cast<std::streamsize>(bytes->size()));
-        if (!output) {
-            return std::unexpected{"failed to write WAV file"};
-        }
+    auto temporary = TemporaryFile::create(path);
+    if (!temporary) {
+        return std::unexpected{temporary.error()};
     }
-    std::filesystem::rename(temporary, path);
-    return {};
+    temporary->stream().write(reinterpret_cast<const char*>(bytes->data()),
+                              static_cast<std::streamsize>(bytes->size()));
+    return temporary->commit();
 }
 
 } // namespace gridphonic::io

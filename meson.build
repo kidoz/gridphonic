@@ -163,6 +163,7 @@ gridphonic_audio_dep = declare_dependency(
 
 io_sources = files(
     'src/io/project_repository.cpp',
+    'src/io/temporary_file.cpp',
     'src/io/wav_writer.cpp',
 )
 gridphonic_io = static_library(

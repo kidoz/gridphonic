@@ -1,7 +1,8 @@
 #include "io/project_repository.hpp"
 
+#include "io/temporary_file.hpp"
+
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <formatx/json.hpp>
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace gridphonic::io {
 namespace {
@@ -496,6 +498,89 @@ void append_song(json::object& root, const core::Project& project)
            std::to_string(error.position.column) + ": " + error.message;
 }
 
+// FormatX rejects duplicate keys by comparing each key with every earlier key of the same
+// object, which is quadratic in the number of members. Legitimate project objects have at most
+// eleven members, so this linear streaming pass bounds the members of every object (and the
+// total number of values) before the duplicate check runs on a document.
+constexpr std::size_t max_members_per_object = 64;
+constexpr std::size_t max_json_values = 2000000;
+
+class StructuralLimits final : public json::sax_handler
+{
+  public:
+    [[nodiscard]] std::expected<void, formatx::error> on_null() override
+    {
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_boolean(bool /*value*/) override
+    {
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_integer(std::int64_t /*value*/) override
+    {
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error>
+    on_unsigned_integer(std::uint64_t /*value*/) override
+    {
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_real(double /*value*/) override
+    {
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_string(std::string_view /*value*/) override
+    {
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_start_array() override
+    {
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_end_array() override
+    {
+        return {};
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_start_object() override
+    {
+        members_.push_back(0);
+        return count_value();
+    }
+    [[nodiscard]] std::expected<void, formatx::error>
+    on_object_key(std::string_view /*key*/) override
+    {
+        if (++members_.back() > max_members_per_object) {
+            return std::unexpected{formatx::error{
+                .kind = formatx::error_kind::unsupported,
+                .message = "Gridphonic project rejected: an object has more than " +
+                           std::to_string(max_members_per_object) + " members",
+            }};
+        }
+        return {};
+    }
+    [[nodiscard]] std::expected<void, formatx::error> on_end_object() override
+    {
+        members_.pop_back();
+        return {};
+    }
+
+  private:
+    [[nodiscard]] std::expected<void, formatx::error> count_value()
+    {
+        if (++values_ > max_json_values) {
+            return std::unexpected{formatx::error{
+                .kind = formatx::error_kind::unsupported,
+                .message = "Gridphonic project rejected: more than " +
+                           std::to_string(max_json_values) + " JSON values",
+            }};
+        }
+        return {};
+    }
+
+    std::vector<std::size_t> members_;
+    std::size_t values_{};
+};
+
 } // namespace
 
 std::string serialize_project(const core::Project& project)
@@ -530,6 +615,17 @@ std::expected<core::Project, std::string> parse_project(std::string_view text)
 {
     if (text.size() > std::size_t{16} * 1024 * 1024) {
         return std::unexpected{"project file exceeds 16 MiB limit"};
+    }
+    StructuralLimits limits;
+    if (auto bounded = json::sax_parse(text, limits,
+                                       json::parse_options{
+                                           .max_depth = 16,
+                                           .reject_duplicate_keys = false,
+                                       });
+        !bounded) {
+        return std::unexpected{bounded.error().kind == formatx::error_kind::unsupported
+                                   ? bounded.error().message
+                                   : format_error(bounded.error())};
     }
     auto parsed = json::parse(text, json::parse_options{
                                         .max_depth = 16,
@@ -603,45 +699,12 @@ std::expected<void, std::string> save_project(const std::filesystem::path& path,
     if (serialized.empty() || serialized.size() > std::size_t{16} * 1024 * 1024) {
         return std::unexpected{"project validation or serialization failed"};
     }
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    std::filesystem::path temporary;
-    std::ofstream output;
-    for (int attempt = 0; attempt < 16; ++attempt) {
-        temporary = path.string() + ".tmp-" + std::to_string(stamp) + "-" + std::to_string(attempt);
-        output.open(temporary, std::ios::out | std::ios::binary | std::ios::noreplace);
-        if (output.is_open()) {
-            break;
-        }
-        output.clear();
+    auto temporary = TemporaryFile::create(path);
+    if (!temporary) {
+        return std::unexpected{temporary.error()};
     }
-    if (!output.is_open()) {
-        return std::unexpected{"failed to create temporary project file"};
-    }
-    struct TemporaryFile
-    {
-        std::filesystem::path path;
-        ~TemporaryFile()
-        {
-            std::error_code ignored;
-            if (!path.empty()) {
-                std::filesystem::remove(path, ignored);
-            }
-        }
-    } cleanup{temporary};
-    output << serialized;
-    output.flush();
-    const bool written = output.good();
-    output.close();
-    if (!written || output.fail()) {
-        return std::unexpected{"failed to write or close project file"};
-    }
-    std::error_code error;
-    std::filesystem::rename(temporary, path, error);
-    if (error) {
-        return std::unexpected{"failed to replace project file: " + error.message()};
-    }
-    cleanup.path.clear();
-    return {};
+    temporary->stream() << serialized;
+    return temporary->commit();
 }
 
 std::expected<core::Project, std::string> load_project(const std::filesystem::path& path)
