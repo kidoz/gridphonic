@@ -49,7 +49,7 @@ void LogSpineApplicationLogger::error(std::string_view category, std::string_vie
     registry_->get(category)->log(logspine::level::error, message, to_logspine_fields(fields));
 }
 
-void LogSpineRuntime::flush()
+void LogSpineRuntime::flush() const
 {
     registry->flush();
 }

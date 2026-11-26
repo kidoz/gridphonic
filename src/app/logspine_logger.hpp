@@ -31,7 +31,7 @@ struct LogSpineRuntime
     std::shared_ptr<logspine::logger_registry> registry;
     std::shared_ptr<IApplicationLogger> application_logger;
 
-    void flush();
+    void flush() const;
 };
 
 [[nodiscard]] LogSpineRuntime create_logspine_runtime();

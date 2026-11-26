@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <ctorwire/ctorwire.hpp>
 #include <exception>
 #include <functional>
@@ -27,6 +28,7 @@
 #include <nk/widgets/split_view.h>
 #include <nk/widgets/switch_widget.h>
 #include <nk/widgets/text_field.h>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -694,14 +696,22 @@ class WorkstationRoot final : public Box
 
 // --- Left sidebar: song order + instruments ---------------------------------
 
-/// Wire mutual-exclusive selection across a set of ListRows.
+/// Wire mutual-exclusive selection across a set of ListRows that share one parent.
 void wire_selection(const std::shared_ptr<std::vector<std::shared_ptr<ListRow>>>& rows)
 {
-    for (std::size_t i = 0; i < rows->size(); ++i) {
-        auto row = (*rows)[i];
-        (void)row->on_clicked().connect([rows, row] {
-            for (const auto& other : *rows) {
-                other->set_selected(other == row);
+    for (const auto& row : *rows) {
+        // The slot is stored inside the row, so it holds only a weak reference to it and finds
+        // its siblings through the parent instead of keeping them alive itself.
+        const std::weak_ptr<ListRow> weak_row = row;
+        (void)row->on_clicked().connect([weak_row] {
+            const auto clicked = weak_row.lock();
+            if (clicked == nullptr || clicked->parent() == nullptr) {
+                return;
+            }
+            for (const auto& sibling : clicked->parent()->children()) {
+                if (auto* list_row = dynamic_cast<ListRow*>(sibling.get())) {
+                    list_row->set_selected(list_row == clicked.get());
+                }
             }
         });
     }
@@ -1106,10 +1116,10 @@ void open_export(const std::shared_ptr<UiContext>& ctx)
     dialog->set_content(body);
     dialog->add_button("Cancel", nk::DialogResponse::Cancel);
     dialog->add_button("Export", nk::DialogResponse::Accept);
-    const std::shared_ptr<nk::Dialog>& keep = dialog;
-    (void)dialog->on_response().connect([ctx, keep](nk::DialogResponse r) {
+    // The window owns a presented dialog until it closes, so nothing else has to keep it alive.
+    (void)dialog->on_response().connect([ctx](nk::DialogResponse response) {
         log_action(*ctx->logger,
-                   r == nk::DialogResponse::Accept ? "export.accept" : "export.cancel");
+                   response == nk::DialogResponse::Accept ? "export.accept" : "export.cancel");
     });
     dialog->present(*ctx->window);
 }
@@ -1208,8 +1218,6 @@ void open_preferences(const std::shared_ptr<UiContext>& ctx)
     body->append(panel);
     dialog->set_content(body);
     dialog->add_button("Done", nk::DialogResponse::Accept);
-    const std::shared_ptr<nk::Dialog>& keep = dialog;
-    (void)dialog->on_response().connect([keep](nk::DialogResponse) {});
     dialog->present(*ctx->window);
 }
 
@@ -1320,27 +1328,61 @@ int run_frontend(int argc, char** argv, gridphonic::app::AppController& controll
     if (ctx->file_worker.joinable()) {
         ctx->file_worker.join();
     }
-    controller.stop_transport();
+    if (controller.transport_playing()) {
+        controller.stop_transport();
+    }
     ctx->set_scheme = {};
     logger.info("app.lifecycle", "frontend stopped", {});
     return exit_code;
 }
 
+/// Reports a failure that escaped every error path. It goes to the standard error stream and to
+/// the log when the log exists, because a desktop launch has no console of its own.
+void report_fatal(const std::optional<gridphonic::app::LogSpineRuntime>& log_runtime,
+                  std::string_view message) noexcept
+{
+    try {
+        std::fputs("gridphonic: fatal error: ", stderr);
+        std::fwrite(message.data(), 1, message.size(), stderr);
+        std::fputc('\n', stderr);
+        std::fflush(stderr);
+        if (log_runtime.has_value()) {
+            const std::array fields{
+                gridphonic::app::LogField{.key = "error", .value = std::string{message}}};
+            log_runtime->application_logger->error("app.lifecycle", "unhandled exception, exiting",
+                                                   fields);
+            log_runtime->flush();
+        }
+    } catch (...) {
+        std::fputs("gridphonic: fatal error could not be written to the log\n", stderr);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
-try {
-    auto log_runtime = gridphonic::app::create_logspine_runtime();
-    auto injector = ctorwire::make_injector(
-        ctorwire::instance<std::shared_ptr<gridphonic::app::IApplicationLogger>>(
-            log_runtime.application_logger),
-        ctorwire::instance<std::shared_ptr<gridphonic::app::IPlaybackService>>(
-            gridphonic::platform::make_metronome_player()));
+{
+    // Declared outside the try block so that a failure is still reported when the log itself
+    // could not be created.
+    std::optional<gridphonic::app::LogSpineRuntime> log_runtime;
+    try {
+        log_runtime = gridphonic::app::create_logspine_runtime();
+        auto injector = ctorwire::make_injector(
+            ctorwire::instance<std::shared_ptr<gridphonic::app::IApplicationLogger>>(
+                log_runtime->application_logger),
+            ctorwire::instance<std::shared_ptr<gridphonic::app::IPlaybackService>>(
+                gridphonic::platform::make_metronome_player()));
 
-    auto controller = injector.create<gridphonic::app::AppController>();
-    const int exit_code = run_frontend(argc, argv, controller, *log_runtime.application_logger);
-    log_runtime.flush();
-    return exit_code;
-} catch (const std::exception&) {
-    return 1;
+        auto controller = injector.create<gridphonic::app::AppController>();
+        const int exit_code =
+            run_frontend(argc, argv, controller, *log_runtime->application_logger);
+        log_runtime->flush();
+        return exit_code;
+    } catch (const std::exception& error) {
+        report_fatal(log_runtime, error.what());
+        return 1;
+    } catch (...) {
+        report_fatal(log_runtime, "an exception of an unknown type");
+        return 1;
+    }
 }
