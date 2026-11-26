@@ -204,6 +204,104 @@ TEST_CASE("MIDI type 0 export preserves supported model events")
     CHECK(round_trip->tracks[0].events[2].kind == gridphonic::midi::MidiEventKind::SysEx);
 }
 
+TEST_CASE("MIDI import rejects structurally invalid files instead of modelling them")
+{
+    namespace midi = gridphonic::midi;
+    using Bytes = std::vector<std::uint8_t>;
+    const auto header = [](std::uint16_t format, std::uint16_t tracks, std::uint16_t division) {
+        return Bytes{'M',
+                     'T',
+                     'h',
+                     'd',
+                     0,
+                     0,
+                     0,
+                     6,
+                     0,
+                     static_cast<std::uint8_t>(format),
+                     0,
+                     static_cast<std::uint8_t>(tracks),
+                     static_cast<std::uint8_t>(division >> 8U),
+                     static_cast<std::uint8_t>(division)};
+    };
+    const auto chunk = [](Bytes data) {
+        Bytes out{'M', 'T', 'r', 'k', 0, 0, 0, static_cast<std::uint8_t>(data.size())};
+        out.insert(out.end(), data.begin(), data.end());
+        return out;
+    };
+    const auto join = [](Bytes out, const Bytes& more) {
+        out.insert(out.end(), more.begin(), more.end());
+        return out;
+    };
+    const Bytes end{0x00, 0xFF, 0x2F, 0x00};
+    REQUIRE(midi::import_smf(join(header(0, 1, 480), chunk(end))));
+
+    CHECK_FALSE(midi::import_smf(join(header(0, 1, 0), chunk(end)))); // zero division
+    CHECK_FALSE(midi::import_smf(header(0, 0, 480)));                 // no tracks
+    CHECK_FALSE(midi::import_smf(join(join(header(0, 2, 480), chunk(end)), chunk(end))));
+    CHECK_FALSE(midi::import_smf(
+        join(header(0, 1, 480),
+             chunk({0x00, 0xFF, 0x51, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x2F, 0x00}))));
+    CHECK_FALSE(midi::import_smf(
+        join(header(0, 1, 480),
+             chunk({0x00, 0xFF, 0x58, 0x04, 0x00, 0x02, 0x18, 0x08, 0x00, 0xFF, 0x2F, 0x00}))));
+    // A byte with its high bit set is a status byte, never a note number or velocity.
+    CHECK_FALSE(midi::import_smf(join(header(0, 1, 480), chunk({0x00, 0x90, 0x80, 0x40, 0x00, 0x90,
+                                                                60, 0, 0x00, 0xFF, 0x2F, 0x00}))));
+    CHECK_FALSE(midi::import_smf(join(header(0, 1, 480), chunk({0x00, 0x90, 60, 0xFF, 0x00, 0x90,
+                                                                60, 0, 0x00, 0xFF, 0x2F, 0x00}))));
+    CHECK_FALSE(midi::import_smf(Bytes(midi::max_smf_bytes + 1, 0)));
+}
+
+TEST_CASE("MIDI SysEx escapes and F0 messages survive a type 0 round trip")
+{
+    namespace midi = gridphonic::midi;
+    using Bytes = std::vector<std::uint8_t>;
+    const auto wrap = [](Bytes track) {
+        Bytes file{
+            'M', 'T',  'h',  'd', 0,   0,   0,   6, 0, 0, 0,
+            1,   0x01, 0xE0, 'M', 'T', 'r', 'k', 0, 0, 0, static_cast<std::uint8_t>(track.size())};
+        file.insert(file.end(), track.begin(), track.end());
+        return file;
+    };
+    // delta 0, F7 escape of two bytes, delta 0, F0 SysEx of two bytes, end of track
+    const Bytes track{0x00, 0xF7, 0x02, 0x7E, 0x7F, 0x00, 0xF0,
+                      0x02, 0x7D, 0x01, 0x00, 0xFF, 0x2F, 0x00};
+    auto imported = midi::import_smf(wrap(track));
+    REQUIRE(imported);
+    REQUIRE(imported->tracks[0].events.size() == 2);
+    CHECK(imported->tracks.at(0).events.at(0).sysex_escape);
+    CHECK_FALSE(imported->tracks.at(0).events.at(1).sysex_escape);
+
+    const auto exported = midi::export_smf_type0(imported->tracks[0], imported->ppq);
+    auto again = midi::import_smf(exported);
+    REQUIRE(again);
+    REQUIRE(again->tracks[0].events.size() == 2);
+    CHECK(again->tracks.at(0).events.at(0).sysex_escape);
+    CHECK(again->tracks.at(0).events.at(1).payload == Bytes{0x7D, 0x01});
+    CHECK_FALSE(again->tracks.at(0).events.at(1).sysex_escape);
+    // The escape keeps its F7 status byte: file header 14 + chunk header 8 + delta 1.
+    REQUIRE(exported.size() > 23);
+    CHECK(exported.at(23) == 0xF7);
+}
+
+TEST_CASE("MIDI export leaves out events it cannot write as a valid file")
+{
+    namespace midi = gridphonic::midi;
+    midi::MidiTrack track;
+    track.events = {
+        {.kind = midi::MidiEventKind::NoteOn, .data1 = 0x80, .data2 = 100},
+        {.kind = midi::MidiEventKind::NoteOn, .data1 = 60, .data2 = 100},
+        {.kind = midi::MidiEventKind::Tempo, .value = 0},
+    };
+    auto imported =
+        midi::import_smf(midi::export_smf_type0(track, gridphonic::core::PpqResolution{960}));
+    REQUIRE(imported);
+    REQUIRE(imported->tracks[0].events.size() == 1);
+    CHECK(imported->tracks.at(0).events.at(0).kind == midi::MidiEventKind::NoteOn);
+    CHECK(imported->tracks.at(0).events.at(0).data1 == 60);
+}
+
 TEST_CASE("Tracker pattern sequencing creates deterministic row events")
 {
     gridphonic::tracker::Pattern pattern{2, 4};

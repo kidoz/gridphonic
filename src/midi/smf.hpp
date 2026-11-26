@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
@@ -9,6 +10,10 @@
 #include <vector>
 
 namespace gridphonic::midi {
+
+/// Largest Standard MIDI File the importer accepts. Parsed events are an order of magnitude
+/// larger than their bytes, so the limit bounds what one import can allocate.
+inline constexpr std::size_t max_smf_bytes = std::size_t{32} * 1024 * 1024;
 
 enum class MidiEventKind : std::uint8_t
 {
@@ -34,6 +39,8 @@ struct MidiEvent
     std::uint8_t data2{};
     std::int32_t value{};
     std::vector<std::uint8_t> payload;
+    /// SysEx only: the file carried this event as an F7 escape, not after an F0 status.
+    bool sysex_escape{false};
 };
 
 struct MidiTrack

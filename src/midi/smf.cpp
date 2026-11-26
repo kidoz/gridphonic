@@ -148,8 +148,25 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
     return exponent;
 }
 
+[[nodiscard]] constexpr bool is_data_byte(std::uint8_t byte)
+{
+    return (byte & 0x80U) == 0U;
+}
+
 [[nodiscard]] bool append_event(std::vector<std::uint8_t>& track_data, const MidiEvent& event)
 {
+    // A data byte with its high bit set would read as the next event's status byte in the
+    // exported file, so an event carrying one is left out rather than written corrupt.
+    const bool has_data2 =
+        event.kind == MidiEventKind::NoteOff || event.kind == MidiEventKind::NoteOn ||
+        event.kind == MidiEventKind::PolyKeyPressure ||
+        event.kind == MidiEventKind::ControlChange || event.kind == MidiEventKind::PitchBend;
+    const bool has_data1 = has_data2 || event.kind == MidiEventKind::ProgramChange ||
+                           event.kind == MidiEventKind::ChannelPressure;
+    if ((has_data1 && !is_data_byte(event.data1)) || (has_data2 && !is_data_byte(event.data2))) {
+        return false;
+    }
+
     switch (event.kind) {
     case MidiEventKind::NoteOff:
         track_data.push_back(static_cast<std::uint8_t>(0x80U | (event.channel & 0x0FU)));
@@ -187,11 +204,17 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
             static_cast<std::uint8_t>((static_cast<std::uint32_t>(event.value) >> 7U) & 0x7FU));
         return true;
     case MidiEventKind::Tempo: {
+        if (event.value <= 0 || event.value > 0xFFFFFF) {
+            return false;
+        }
         const auto payload = tempo_payload(event.value);
         append_meta(track_data, 0x51U, payload);
         return true;
     }
     case MidiEventKind::TimeSignature: {
+        if (event.data1 == 0) {
+            return false;
+        }
         const std::array payload{
             event.data1,
             denominator_exponent(event.data2 == 0 ? 4 : event.data2),
@@ -205,7 +228,7 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
         append_meta(track_data, event.data1, event.payload);
         return true;
     case MidiEventKind::SysEx:
-        track_data.push_back(0xF0U);
+        track_data.push_back(event.sysex_escape ? 0xF7U : 0xF0U);
         append_delta(track_data, static_cast<std::uint32_t>(event.payload.size()));
         track_data.insert(track_data.end(), event.payload.begin(), event.payload.end());
         return true;
@@ -261,13 +284,20 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
                             .data1 = *meta_type,
                             .payload = std::move(*payload)};
             if (*meta_type == 0x51U && event.payload.size() == 3) {
-                event.kind = MidiEventKind::Tempo;
-                event.value = static_cast<std::int32_t>(
+                const auto microseconds = static_cast<std::int32_t>(
                     (static_cast<std::uint32_t>(event.payload[0]) << 16U) |
                     (static_cast<std::uint32_t>(event.payload[1]) << 8U) | event.payload[2]);
+                if (microseconds == 0) {
+                    return std::unexpected{"MIDI tempo is zero microseconds per quarter note"};
+                }
+                event.kind = MidiEventKind::Tempo;
+                event.value = microseconds;
             } else if (*meta_type == 0x58U && event.payload.size() >= 2) {
                 if (event.payload[1] > 7U) {
                     return std::unexpected{"MIDI time-signature denominator exponent is too large"};
+                }
+                if (event.payload[0] == 0) {
+                    return std::unexpected{"MIDI time-signature numerator is zero"};
                 }
                 event.kind = MidiEventKind::TimeSignature;
                 event.data1 = event.payload[0];
@@ -291,7 +321,8 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
             }
             track.events.push_back({.tick = core::PpqTick{absolute_tick},
                                     .kind = MidiEventKind::SysEx,
-                                    .payload = std::move(*payload)});
+                                    .payload = std::move(*payload),
+                                    .sysex_escape = status == 0xF7U});
             running_status = 0;
             continue;
         }
@@ -302,11 +333,17 @@ void append_meta(std::vector<std::uint8_t>& out, std::uint8_t type,
         if (!data1) {
             return std::unexpected{"truncated MIDI channel event"};
         }
+        if (!is_data_byte(*data1)) {
+            return std::unexpected{"MIDI data byte has its high bit set"};
+        }
         std::uint8_t data2_value = 0;
         if (command != 0xC0U && command != 0xD0U) {
             auto data2 = reader.u8();
             if (!data2) {
                 return std::unexpected{"truncated MIDI channel event"};
+            }
+            if (!is_data_byte(*data2)) {
+                return std::unexpected{"MIDI data byte has its high bit set"};
             }
             data2_value = *data2;
         }
@@ -366,6 +403,9 @@ std::vector<std::uint8_t> encode_variable_length_quantity(std::uint32_t value)
 
 std::expected<MidiFile, std::string> import_smf(std::span<const std::uint8_t> bytes)
 {
+    if (bytes.size() > max_smf_bytes) {
+        return std::unexpected{"MIDI data exceeds the 32 MiB import limit"};
+    }
     Reader reader(bytes);
     auto header_tag = reader.bytes(4);
     if (!header_tag || !equal_tag(*header_tag, {'M', 'T', 'h', 'd'})) {
@@ -385,8 +425,17 @@ std::expected<MidiFile, std::string> import_smf(std::span<const std::uint8_t> by
     if ((*division & 0x8000U) != 0U) {
         return std::unexpected{"SMPTE MIDI division is not supported"};
     }
+    if (*division == 0) {
+        return std::unexpected{"MIDI division must be positive"};
+    }
     if (*format > 1) {
         return std::unexpected{"only SMF type 0 and type 1 are supported"};
+    }
+    if (*track_count == 0) {
+        return std::unexpected{"MIDI file declares no tracks"};
+    }
+    if (*format == 0 && *track_count != 1) {
+        return std::unexpected{"SMF type 0 must contain exactly one track"};
     }
 
     MidiFile file{.format = *format,
