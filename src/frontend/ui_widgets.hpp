@@ -694,6 +694,17 @@ class ListRow final : public CanvasBase
         return false;
     }
 
+    /// A focused row can be chosen from the keyboard, like a button.
+    bool handle_key_event(const nk::KeyEvent& event) override
+    {
+        if (event.type == nk::KeyEvent::Type::Press &&
+            (event.key == nk::KeyCode::Return || event.key == nk::KeyCode::Space)) {
+            clicked_.emit();
+            return true;
+        }
+        return false;
+    }
+
     void snapshot(nk::SnapshotContext& ctx) const override
     {
         const auto b = allocation();
@@ -803,6 +814,40 @@ class TabStrip final : public CanvasBase
                 return true;
             }
             x += w + 8.0F;
+        }
+        return true;
+    }
+
+    /// Arrow keys move between the tabs of a focused strip.
+    bool handle_key_event(const nk::KeyEvent& event) override
+    {
+        const bool unmodified =
+            (event.modifiers & (nk::Modifiers::Ctrl | nk::Modifiers::Super | nk::Modifiers::Alt |
+                                nk::Modifiers::Shift)) == nk::Modifiers::None;
+        const int last = static_cast<int>(tabs_.size()) - 1;
+        if (event.type != nk::KeyEvent::Type::Press || !unmodified || last < 0) {
+            return false;
+        }
+        int next = 0;
+        switch (event.key) {
+        case nk::KeyCode::Right:
+            next = std::min(selected_ + 1, last);
+            break;
+        case nk::KeyCode::Left:
+            next = std::max(selected_ - 1, 0);
+            break;
+        case nk::KeyCode::Home:
+            break;
+        case nk::KeyCode::End:
+            next = last;
+            break;
+        default:
+            return false;
+        }
+        if (next != selected_) {
+            selected_ = next;
+            changed_.emit(selected_);
+            queue_redraw();
         }
         return true;
     }
