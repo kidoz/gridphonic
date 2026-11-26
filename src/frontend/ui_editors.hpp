@@ -622,7 +622,11 @@ class MixerStrip final : public CanvasBase
 
     [[nodiscard]] nk::SizeRequest measure(const nk::Constraints& /*c*/) const override
     {
-        const float w = cfg_.master ? 78.0F : 56.0F;
+        // Minimum widths keep four track strips plus the wider Master strip
+        // inside the fixed 316 px mixer (design handoff §1d: ~50 px tracks,
+        // 66 px Master). 0.7.x honors minimum widths and container padding,
+        // so oversized minimums overflowed the panel and clipped Master.
+        const float w = cfg_.master ? 66.0F : 50.0F;
         return {w, height_, w + 40.0F, height_};
     }
 

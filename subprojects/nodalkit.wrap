@@ -1,4 +1,4 @@
 [wrap-git]
 url = https://github.com/kidoz/nodalkit.git
-revision = d342ac8ed3878766e6eda5a2d5e044b085eef03f
+revision = v0.7.1
 depth = 1
